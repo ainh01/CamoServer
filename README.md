@@ -1,0 +1,490 @@
+# Server control plane
+
+Go + PostgreSQL control plane for `profile-manager` runners. It owns the
+Google, proxy and Roblox inventory and coordinates Phase 1, Phase 2 and Phase 3
+jobs. Runners connect outbound over WebSocket and receive only the inventory
+needed for the job they are currently assigned.
+
+The development phase is public and secret-free. Authentication, TLS
+termination and credential encryption are deferred; do not expose this API to
+an untrusted network.
+
+## Run with Docker Compose
+
+```sh
+docker compose -f server/compose.yaml up -d --build
+```
+
+The server listens on `:3323` inside the container and Compose publishes it on
+the host loopback only (`127.0.0.1:3323:3323`), so a local reverse proxy can
+reach it without exposing the port directly. The development API is
+unauthenticated; anyone who reaches it can control the server.
+
+```sh
+curl http://127.0.0.1:3323/healthz
+curl http://127.0.0.1:3323/readyz
+```
+
+`/healthz` only checks that the process is alive. `/readyz` also pings
+PostgreSQL. Compose keeps two named volumes, `postgres-data` for the database
+and `artifact-data` mounted at `/artifacts`.
+
+## HTTPS with Caddy
+
+Caddy obtains and renews the certificate automatically. Add one site block to
+the existing Caddyfile, replacing the domain with your own:
+
+```caddyfile
+regacc.autos {
+    reverse_proxy 127.0.0.1:3323
+}
+```
+
+Validate and reload Caddy, then check the proxied endpoint:
+
+```sh
+caddy validate --config /etc/caddy/Caddyfile
+systemctl reload caddy
+curl -fsS https://regacc.autos/healthz
+```
+
+Caddy proxies the Runner WebSocket on the same block. Point the Runner at
+`https://regacc.autos`; it connects to `wss://regacc.autos/ws/runner`
+automatically. Certificates renew on their own, with no cron job.
+
+The SQL schema lives in `internal/store/migrations/` and is applied
+automatically when the server starts. `001_initial.sql` creates the inventory,
+job, attempt and event tables. `002_session_retry.sql` replaces the
+single-session-per-Google-account constraint with a partial unique index so a
+Google account can have one active (`preparing` or `ready`) browser session and
+any number of failed historical sessions.
+
+## Browser control panel
+
+Open `http://127.0.0.1:3323/` in a browser. The built-in page is served by the
+server binary (plain HTML/CSS/JS embedded in the Go build) and covers the
+everyday workflow without using the API directly:
+
+- **Overview** shows inventory counts, connected runners and recent jobs.
+- **Jobs** creates batches of combined jobs: **Phase 1 + Phase 2 + harvest**
+  (saves consistent accounts), **Phase 1 + Phase 2 + Phase 3 + harvest**
+  (default, saves harvested accounts) and **Phase 3 + harvest** (upgrades
+  consistent accounts). Enter a count and the server picks the next unused
+  accounts and proxies automatically; **Phase 3 + harvest** shows how many
+  consistent Roblox accounts are available right now. Phase 3 lets you set the
+  birthday and gender; a blank year defaults to 2008 and blank month and day are
+  random.
+  **Clean done jobs** removes succeeded, failed and canceled job history and
+  its logs; active jobs are kept.
+- **Runners** lists registered runners with live connection, slot, CPU and RAM
+  status. **Clear disconnected** removes disconnected runners from the list;
+  their job history is kept and a runner reappears when it reconnects.
+- **Google accounts** and **Proxies** list inventory, let you enable/disable or
+  archive/restore records, and include a bulk box. The Google table loads 100
+  rows per page; **Newer** and **Older** follow the server cursor, and the search
+  box filters the current page. Its overview, page header and job form show the
+  available count from a summary query, not the loaded page, and the Google page
+  header shows that count as a large figure. The proxy
+  table loads at most 1,000 rows per refresh. The
+  Google box adds or updates by email. The proxy box adds every line by default,
+  keeping duplicates for rotating endpoints; uncheck **Keep duplicates** to
+  update matching scheme/host/port/username rows and add new ones. **Empty
+  Google accounts** archives every active Google account so only a newly
+  imported batch is used by new jobs, and **Empty proxies** does the same for
+  proxies; archived rows stay restorable from **Show archived**. **Load all**
+  streams every active row into the box and **Download** saves the same text;
+  **Apply** sends the box as one stream and reports applied, invalid and the
+  first 100 error lines.
+- **Roblox accounts** is an export box, not a per-account table. The selected
+  state loads by default. Choose harvested, consistent or all states to load
+  those rows, then **Download** the box. Downloading archives the rows it
+  streamed, so they leave the export box and appear in the separate **Archived
+  accounts** box. The archive box loads only when its button is pressed.
+  **Clean Roblox cookies** clears archived cookies and keeps the rows and
+  usernames; active accounts are untouched. Use **Import** to add Roblox
+  accounts.
+- **Import** remains an add-only JSON path for smaller imports; Roblox import
+  can mark rows as harvested or consistent.
+- **Download** links to the Runner and Bypass cookie apps and their guides. The
+  links open on the hosting sites.
+
+Runner browsers are headless by default; the runner's Headful browser checkbox
+opens a visible window for its jobs.
+
+Passwords and cookies are redacted from list and detail APIs. The Google and
+proxy bulk boxes and the Roblox export box return them as text. Loading millions
+of rows into a browser textarea is limited by browser memory; use **Download**
+for a very large export, or download the editable text and edit it outside the
+browser.
+
+Section links use URL fragments, so reload, Back and Forward retain the section,
+not form contents or search filters. Expand **Quick start** on Overview to read
+the introductory instructions. Google overview counts come from the server
+summary; other overview counts describe loaded rows (up to 500 jobs and 1,000
+Roblox or proxy records). If a refresh fails, the header shows the last
+successful update time or indicates that no data loaded.
+
+With Python Playwright and its Chromium browser installed, run
+`python tests/test_dashboard.py` from `server/` to check navigation, refresh
+feedback and theme contrast against mocked responses. No database is required.
+
+## API
+
+All endpoints are under `/api/v1` except the WebSocket route and health checks.
+List endpoints accept `limit` (1-1000, default 100) and `offset`. Inventory list
+endpoints accept `include_archived=true`. JSON requests must contain exactly one
+JSON document. Unexpected errors handled by the HTTP store error mapper return a
+generic `internal_error`, not the database error text.
+
+Single-record inventory GET and successful PATCH responses include an `ETag`.
+Send that value unchanged in `If-Match` on PATCH to protect edits made from an
+older view. An outdated token returns 412. A concurrent change during the
+server's read/write window returns 409 even without a token. Reload the record
+and review the changes before resubmitting. Without `If-Match`, changes made
+before the server reads the record are not detected. Migration 003 advances
+`updated_at` on every inventory update, including archive and restore.
+
+### Inventory
+
+Proxies:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/proxies` | Create a proxy |
+| `GET` | `/api/v1/proxies` | List proxies (passwords redacted) |
+| `GET` | `/api/v1/proxies/{id}` | Get one proxy |
+| `PATCH` | `/api/v1/proxies/{id}` | Update scheme, host, port, credentials or `enabled` |
+| `DELETE` | `/api/v1/proxies/{id}` | Archive the proxy |
+| `POST` | `/api/v1/proxies/{id}/restore` | Restore an archived proxy |
+| `POST` | `/api/v1/proxies/import` | Add-only bulk import from text |
+| `POST` | `/api/v1/proxies/empty` | Archive every active proxy; returns the archived count |
+| `GET` | `/api/v1/proxies/bulk` | Download every non-archived proxy as editable text |
+| `POST` | `/api/v1/proxies/bulk` | Add every row by default, keeping duplicates; `mode=upsert` updates by scheme/host/port/username |
+
+Google accounts:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/google-accounts` | Create a Google account |
+| `GET` | `/api/v1/google-accounts` | List Google accounts (passwords redacted); `limit` defaults to 100, `before` continues from `next_cursor` |
+| `GET` | `/api/v1/google-accounts/summary` | Active total, available and Phase 1 ready counts |
+| `GET` | `/api/v1/google-accounts/{id}` | Get one Google account |
+| `PATCH` | `/api/v1/google-accounts/{id}` | Update fields; manual state changes are limited to `available` and `disabled` |
+| `DELETE` | `/api/v1/google-accounts/{id}` | Archive the Google account |
+| `POST` | `/api/v1/google-accounts/{id}/restore` | Restore an archived account |
+| `POST` | `/api/v1/google-accounts/import` | Add-only bulk import from text |
+| `POST` | `/api/v1/google-accounts/empty` | Archive every active Google account; returns the archived count |
+| `GET` | `/api/v1/google-accounts/bulk` | Download every non-archived Google account as editable text |
+| `POST` | `/api/v1/google-accounts/bulk` | Add or update by email from `text/plain` |
+
+Roblox accounts:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/roblox-accounts` | Create a persistent or harvested account |
+| `GET` | `/api/v1/roblox-accounts` | List accounts; optional `state=persistent` or `state=harvested` (cookies redacted) |
+| `GET` | `/api/v1/roblox-accounts/summary` | Active total, consistent, harvested and available counts; available means consistent accounts without an active Phase 3 + harvest job |
+| `GET` | `/api/v1/roblox-accounts/{id}` | Get one account |
+| `PATCH` | `/api/v1/roblox-accounts/{id}` | Update username or cookie; changing `state` is rejected |
+| `DELETE` | `/api/v1/roblox-accounts/{id}` | Archive the account |
+| `POST` | `/api/v1/roblox-accounts/{id}/restore` | Restore an archived account |
+| `POST` | `/api/v1/roblox-accounts/clean-cookies` | Clear cookies and harvest text on archived accounts only; rows and usernames stay |
+| `POST` | `/api/v1/roblox-accounts/import` | Add-only bulk import of `username:matkhau:<cookie>` rows as harvested or consistent (`state`) |
+| `GET` | `/api/v1/roblox-accounts/bulk` | Stream Roblox accounts with a username; optional `state=persistent` or `state=harvested`; `archive=true` streams active rows then archives exactly those rows, and `archived=true` streams archived rows instead |
+| `POST` | `/api/v1/roblox-accounts/bulk` | Add or update by username from `text/plain`; `state` selects the state of new rows |
+| `GET` | `/api/v1/roblox-accounts/export` | Download non-archived rows as `accounts.txt`; optional `state=harvested` (default) or `state=persistent` |
+
+Archive is a soft delete: the row stays in PostgreSQL with `deleted_at` set,
+and default inventory lists exclude archived rows. Archiving does not revoke
+previously queued work. There is no hard-delete endpoint or edit history.
+**Clean Roblox cookies** keeps archived rows and usernames but empties their
+cookies and harvest text; active accounts are untouched.
+
+Add-only import formats (`POST .../import`):
+
+- Google: `email|password|login URL`, at most 10,000 rows per request.
+  Duplicate normalized emails are reported as `duplicates`.
+- Proxies: one per line, at most 100,000 rows per request. Accepted forms are
+  `host:port`, `host:port:user:pass`, `user:pass@host:port` and
+  `http://...` / `socks5://...` URLs. `default_scheme` defaults to `http`.
+- Roblox: `username:matkhau:<cookie>`, at most 100,000 rows per request.
+  `state` selects `harvested` (default) or `persistent` (shown as "consistent"
+  in the UI).
+
+Bulk editing formats (`POST .../bulk`, `GET .../bulk`):
+
+- Google: `email|password|login URL`, one row per line. A previously unseen,
+  non-archived email becomes an available account. An existing active email
+  updates password and login URL while keeping its state, runner assignment and
+  session assignment.
+- Proxies: the same syntax as import. Every valid line is added as a new enabled
+  proxy by default, including duplicates, which fits rotating endpoints. With
+  `mode=upsert`, a previously unseen address is added enabled and an existing
+  active scheme/host/port/username updates its password while keeping its
+  enabled state.
+- Roblox: `username:matkhau:<cookie>`, one row per line. A previously unseen
+  username uses the `state` query value, default `harvested`. An existing
+  active username updates its cookie and keeps its state; a harvested row also
+  rewrites its harvest text.
+- `GET` streams every non-archived row as `text/plain`; Roblox accepts
+  `state=persistent` or `state=harvested` to filter and streams both states when
+  omitted. With `archive=true`, Roblox streams the active rows and then archives
+  exactly the rows it streamed, after the stream succeeds. With `archived=true`
+  it streams archived rows instead; the two flags cannot be combined. `POST`
+  accepts a streaming `text/plain` body with no row limit and
+  returns
+  `{"applied":N,"invalid":M,"errors":[{"line":L,"message":"..."}]}`. Invalid
+  rows are skipped and reported with their line number; batches of 5,000 valid
+  rows are applied as the stream is read.
+- Natural-key matching never touches archived rows. Lines removed from the box
+  do not delete or archive records; the box only adds and updates. Record IDs
+  are never required or sent.
+
+### Runners
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/runners` | List runners not hidden by **Clear disconnected** |
+| `POST` | `/api/v1/runners/clear-disconnected` | Hide disconnected runners from the list |
+
+A hidden runner reappears when it registers again. Its runner record and job
+history are kept.
+
+### Jobs
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/jobs` | Create one or a batch of queued jobs |
+| `GET` | `/api/v1/jobs` | List jobs, newest first |
+| `GET` | `/api/v1/jobs/{id}` | Job detail |
+| `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a queued, assigned or running job |
+| `GET` | `/api/v1/jobs/{id}/events` | Recorded runner events for the job |
+| `POST` | `/api/v1/jobs/clean-done` | Delete succeeded, failed and canceled jobs, attempts, events and artifacts |
+
+HTTP job creation, list and detail responses omit payloads and results but keep
+the error code and message so a failed job explains itself. Event responses keep
+IDs, timestamps, standard levels (`debug`, `info`, `warn`, `error`; other levels
+become `unknown`), phase, message and data. **Clean done jobs** deletes terminal
+job history, its attempts, events and artifacts, and clears Roblox account
+links to those jobs; queued, assigned and running jobs are kept.
+
+Create a job or batch with:
+
+```json
+{
+  "type": "phase1_phase2_phase3_harvest",
+  "count": 100,
+  "requested_runner_id": "00000000-0000-0000-0000-000000000000",
+  "payload": {}
+}
+```
+
+`count` defaults to 1 and accepts at most 100,000 per request. The response is
+`{"requested": N, "created": M, "job_ids": [...]}`. For the combined types and
+`phase3_harvest` the server picks the next unused accounts in one transaction
+(`available` Google accounts, or `persistent` Roblox accounts for
+`phase3_harvest`) and the next enabled proxy for each job. When fewer accounts
+are available than requested, jobs are created for the available ones and
+`created` is smaller than `requested`. An explicit account id is only accepted
+with `count` 1.
+
+Supported types:
+
+- `phase1_phase2_harvest`: Phase 1 + Phase 2 in one browser; saves a consistent
+  (`persistent`) Roblox account.
+- `phase1_phase2_phase3_harvest`: Phase 1 + Phase 2 + Phase 3 + harvest in one
+  browser; saves a harvested Roblox account. This is the default in the web UI.
+- `phase3_harvest`: upgrades a consistent Roblox account to harvested; `count`
+  picks the next consistent accounts. The runner receives that account's Phase 2
+  `.ROBLOSECURITY` cookie and does not run the Google link flow.
+  `roblox_account_id` is optional with `count` 1.
+- `phase1` requires `google_account_id`. The account must be `available`. The
+  proxy is selected when the job is created. `requested_runner_id` is optional;
+  when omitted, a Google account `assigned_runner_id` is used if present.
+- `phase2` and `phase2_phase3_harvest` require `google_account_id` in
+  `phase1_ready` state with a ready browser session. They always run on the
+  runner that owns that session and reuse its proxy and `workspace_ref`.
+
+The legacy single-step types remain available for existing data and API
+clients; the web UI exposes only the three combined types above.
+
+A Google or Roblox account cannot have two active jobs of the same ownership
+scope at once. Only one active job per account is allowed for the account's
+job types.
+
+### Proxy rotation
+
+There are no health checks, latency scores or fixed proxy-to-profile bindings.
+Every new Phase 1 or Phase 3 job takes the next enabled, non-archived proxy in
+`id` order, keyed by the persisted `proxy_rotation_state.last_id` and wrapping
+to the first enabled proxy at the end. The selected proxy is stored on the job
+and reused by every attempt of that job and by the browser session created for
+it. Archived or disabled proxies are skipped. Phase 2 reuses the session proxy
+and never rotates mid-session.
+
+### Account state rules
+
+Google account states: `available`, `reserved`, `phase1_ready`, `used`,
+`disabled`. Phase 1 moves an account from `available` to `reserved` when the job
+is leased, and to `phase1_ready` when the runner reports success. Phase 2 marks
+it `used` after a successful OAuth result. Operators can only toggle accounts
+between `available` and `disabled`; job-managed states are rejected by PATCH.
+
+Roblox account states: `persistent` (shown as "consistent" in the UI) and
+`harvested`. `phase1_phase2_harvest` and Phase 2 create a persistent account.
+`phase1_phase2_phase3_harvest`, `phase2_phase3_harvest` and `phase3_harvest`
+results are the only paths that change an account to `harvested`. The
+transition is one-way: PATCH cannot change state, and the store preserves
+`harvested` even if an update carries another value.
+
+Duplicate result delivery is idempotent. A duplicate completion for an attempt
+whose result was already applied does not insert a second Roblox account, does
+not duplicate harvest text, and does not release runner slots twice. A late
+result for an attempt that was already removed is acknowledged without an
+error, so the runner discards its stored copy instead of retrying it.
+
+### Runner assignment and leases
+
+Manual assignment uses `requested_runner_id` on job creation. A job with a
+requested runner is only offered to that runner. Phase 2 jobs always request
+the runner that owns the browser session. Automatic jobs are shared evenly:
+a runner that is ahead of the least-loaded connected runner with free capacity
+does not lease another automatic job, so runners keep similar active loads.
+
+A runner leases work only after it has registered and is connected, while
+`active_slots < slot_limit`. A runner reports a high server-side ceiling and
+paces itself by live CPU and RAM, so every connected runner is eligible for
+every job type; the old `headful` / `virtual_display` capability gating was
+removed. Runner browsers are headless by default; the runner's Headful checkbox
+opens the window when selected. With the runner's default persistent browser
+mode, one browser process serves the self-contained job types (`phase3_harvest`
+and the combined Phase 1/2/3 types) and each job gets a fresh context with its
+own proxy and no cookies from earlier jobs. The `phase1`, `phase2` and
+`phase2_phase3_harvest` types keep a per-job browser because they carry a Google
+session from Phase 1 to Phase 2.
+
+Leases last two minutes and are extended by heartbeats. The background reaper
+requeues expired attempts up to three attempts, releases the runner slot, and
+resets an uncommitted Phase 1 reservation. Attempts carry a server-generated
+`attempt_id`; results and events for an expired or superseded attempt are
+ignored, so a late runner cannot overwrite a newer attempt. Canceling a queued
+job finalizes it immediately. Canceling an active job also finalizes it
+immediately, releases its runner slot and Phase 1 reservation, and sends
+`job.cancel` to the assigned runner. The server ignores any result that runner
+reports later, so cancellation still works when the runner is slow, frozen or
+disconnected.
+
+## Runner WebSocket protocol
+
+Connect to either route with the runner UUID:
+
+```
+ws://127.0.0.1:3323/ws/runner?runner_id=<uuid>
+ws://127.0.0.1:3323/api/v1/ws/runner?runner_id=<uuid>
+```
+
+Messages are JSON envelopes. `protocol` must be `1`, `type` selects the
+message, `message_id` correlates replies, and `payload` is a JSON object.
+`job_id` and `attempt_id` are UUIDs; they are the zero UUID when a message is
+not associated with a job or attempt. The server never sends inventory except
+inside a `job.assign` payload for the job being leased.
+
+Runner-to-server messages:
+
+| Type | Payload | Effect |
+|---|---|---|
+| `runner.hello` | `name`, `os`, `app_version`, `slot_limit`, `capabilities` | Registers or updates the runner; server replies `runner.welcome` |
+| `runner.ready` | none | Requests work; server replies `job.assign` or `runner.idle` |
+| `runner.heartbeat` | `cpu_percent`, `memory_percent` | Updates runner usage and extends the active lease; replies `runner.heartbeat_ack` |
+| `job.ack` | none | Moves an assigned attempt to `running` |
+| `job.event` / `job.progress` | `level`, `phase`, `message`, `data` | Stores a job event |
+| `job.result` | `outcome`, plus job-type fields | Finalizes the attempt; replies `job.ack_result` |
+
+`job.result` outcomes are `succeeded`, `failed` and `canceled`. Success fields
+by job type:
+
+- `phase1`: `workspace_ref` (required).
+- `phase2`: `roblox_cookie` (required); optional `username`.
+- `phase2_phase3_harvest`: `roblox_cookie` and `username` (both required); the
+  server writes `username:matkhau:<cookie>` as `harvest_text` and records the
+  job as both the Phase 2 and Phase 3 reference.
+- `phase1_phase2_harvest`: `roblox_cookie` and `username` (both required); the
+  server saves a `persistent` Roblox account for the Google account and marks
+  the Google account `used`.
+- `phase1_phase2_phase3_harvest`: `roblox_cookie` and `username` (both
+  required); the server saves a `harvested` account with the job as both the
+  Phase 2 and Phase 3 reference and marks the Google account `used`.
+- `phase3_harvest`: `username` and `roblox_cookie` (both required); the server
+  writes `username:matkhau:<cookie>` as `harvest_text`.
+
+The runner does not look up the Roblox username for a harvest. It reports the
+fixed name `username` whenever a `.ROBLOSECURITY` cookie exists, so a missing
+name cannot fail a harvest. The server still requires a nonempty `username` on
+harvest results.
+
+Server-to-runner messages: `runner.welcome`, `runner.idle`, `job.assign`,
+`runner.heartbeat_ack`, `job.ack_result`, `job.cancel` and `error`.
+
+`job.assign` payload shape:
+
+```json
+{
+  "job": { "id": "...", "type": "phase1", "payload": {} },
+  "work": {
+    "proxy": { "scheme": "http", "host": "proxy.test", "port": 8080 },
+    "google_account": { "email": "person@example.test", "login_url": "https://example.test/login" }
+  }
+}
+```
+
+`work` contains the job's own `payload` fields plus the job-scoped inventory
+for its type: `google_account` and `proxy` for Phase 1 and the two combined
+Phase 1 types, `workspace_ref` and `proxy` for Phase 2, and `roblox_account`
+and `proxy` for Phase 3.
+
+## Development and tests
+
+Tests that need PostgreSQL require `TEST_DATABASE_URL` naming a disposable
+database. Each test creates and drops its own schema, so tests can run in
+parallel against one database. The Docker build compiles the server; it does
+not run tests. Run the database-free tests separately:
+
+```sh
+docker run --rm -v "$PWD/server:/src" -w /src golang:1.24-alpine \
+  sh -c 'go vet ./... && go test ./internal/domain ./internal/runnerhub'
+```
+
+For the database and end-to-end suites, start a disposable PostgreSQL and run:
+
+```sh
+docker run --rm --network camoucat-server-test-net \
+  -e TEST_DATABASE_URL='postgres://camoucat:camoucat@camoucat-server-test-db:5432/camoucat_test?sslmode=disable' \
+  -v "$PWD/server:/src" -w /src golang:1.24-alpine \
+  go test ./... -v
+```
+
+The suite covers parser edge cases, archive/restore with no row removal,
+round-robin proxy rotation, natural-key bulk edits, clear-disconnected
+runners, duplicate-job rejection, Phase 1/2/3 lifecycle, combined harvest
+references, one-way state transitions, idempotent duplicate results, lease
+expiry and stale-attempt fencing, manual runner assignment, and an end-to-end
+HTTP + WebSocket Phase 1 then Phase 2 flow.
+
+`Store.Open` uses the Compose database DSN
+(`postgres://camoucat:camoucat@db:5432/camoucat?sslmode=disable`). `OpenDSN` is
+available for non-Compose deployments and tests.
+
+## Current limits and handoff
+
+The server foundation is complete and tested. The following work remains for a
+continuation coding model:
+
+- The runner client and job executor live in `profile-manager` (`camoucat-runner.exe`
+  and `--runner`); browser launches from Runner mode are headless unless the
+  Headful browser checkbox is selected.
+- Add artifact upload/download handlers and runner-side artifact transfer. The
+  `artifacts` table and `/artifacts` volume exist, but no artifact HTTP route is
+  implemented yet.
+- On runner reconnect, in-flight jobs currently wait for the two-minute lease
+  to expire and be requeued; add immediate lease recovery if faster failover is
+  required.

@@ -1,0 +1,27 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: camoucat
+      POSTGRES_PASSWORD: camoucat
+      POSTGRES_DB: camoucat
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U camoucat -d camoucat"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  server:
+    build: .
+    ports:
+      - "127.0.0.1:3323:3323"
+    volumes:
+      - artifact-data:/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  artifact-data:

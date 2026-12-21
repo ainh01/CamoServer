@@ -1,0 +1,248 @@
+"""Browser checks against embedded assets, with no live API or database."""
+import re
+import unittest
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from playwright.sync_api import expect, sync_playwright
+
+WEB = Path(__file__).resolve().parents[1] / 'internal/httpapi/web'
+
+
+def luminance(rgb):
+    channels = [int(c) / 255 for c in re.findall(r'\d+', rgb)]
+    linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channels]
+    return sum(a * b for a, b in zip(linear, (.2126, .7152, .0722)))
+
+
+class Dashboard(unittest.TestCase):
+    def setUp(self):
+        driver = sync_playwright().start()
+        self.addCleanup(driver.stop)
+        browser = driver.chromium.launch()
+        self.addCleanup(browser.close)
+        self.page = browser.new_page(color_scheme='dark', viewport={'width': 360, 'height': 800})
+        self.failed = False
+        self.bulk_requests = []
+        self.google_requests = []
+        self.page.route('**/*', self.respond)
+        self.page.goto('http://dashboard.test/')
+        self.page.wait_for_function('state.lastLoaded > 0 && !state.busy', timeout=3000)
+
+    def respond(self, route):
+        parsed = urlparse(route.request.url)
+        path = parsed.path.removeprefix('/')
+        query = parse_qs(parsed.query)
+        if path in ('', 'app.css', 'app.js'):
+            route.fulfill(path=WEB / (path or 'index.html'))
+        elif path == 'api/v1/roblox-accounts/bulk':
+            self.bulk_requests.append(query)
+            body = (
+                'archived-user:matkhau:archived-cookie\n'
+                if query.get('archived') == ['true']
+                else 'box-user:matkhau:box-cookie\n'
+            )
+            route.fulfill(status=200, content_type='text/plain', body=body)
+        elif path == 'api/v1/google-accounts/summary':
+            route.fulfill(status=200, json={'total': 3, 'available': 2, 'phase1_ready': 1})
+        elif path == 'api/v1/roblox-accounts/summary':
+            route.fulfill(status=200, json={'total': 3, 'persistent': 2, 'harvested': 1, 'available': 1})
+        elif path == 'api/v1/google-accounts':
+            self.google_requests.append(query)
+            if query.get('before') == ['older-token']:
+                body = {
+                    'items': [{'id': '33333333-3333-3333-3333-333333333333', 'email': 'older@example.test',
+                               'state': 'phase1_ready', 'updated_at': '2026-12-20T17:00:00Z'}],
+                    'next_cursor': '',
+                }
+            else:
+                body = {
+                    'items': [
+                        {'id': '11111111-1111-1111-1111-111111111111', 'email': 'newer@example.test',
+                         'state': 'available', 'updated_at': '2026-12-20T18:00:00Z'},
+                        {'id': '22222222-2222-2222-2222-222222222222', 'email': 'second@example.test',
+                         'state': 'phase1_ready', 'updated_at': '2026-12-20T17:30:00Z'},
+                    ],
+                    'next_cursor': 'older-token',
+                }
+            route.fulfill(status=200, json=body)
+        elif path.startswith('api/'):
+            route.fulfill(status=503 if self.failed else 200, json={'items': []})
+        else:
+            route.abort()
+
+    def test_job_form_offers_batch_steps(self):
+        page = self.page
+        page.click('[data-page=jobs]')
+        options = page.locator('#job-type option').evaluate_all('nodes => nodes.map(n => n.value)')
+        self.assertEqual(options, ['phase1_phase2_harvest', 'phase1_phase2_phase3_harvest', 'phase3_harvest'])
+        self.assertEqual(page.locator('#job-type').input_value(), 'phase1_phase2_phase3_harvest')
+        self.assertEqual(page.locator('#job-count').input_value(), '1')
+        page.fill('#job-count', '0')
+        expect(page.locator('#job-submit')).to_be_disabled()
+        page.fill('#job-count', '250')
+        expect(page.locator('#job-submit')).to_be_enabled()
+        page.select_option('#job-type', 'phase1_phase2_harvest')
+        expect(page.locator('#job-birthday')).to_be_hidden()
+        expect(page.locator('#job-hint')).to_contain_text('2 available')
+        page.select_option('#job-type', 'phase3_harvest')
+        expect(page.locator('#job-birthday')).to_be_visible()
+        expect(page.locator('#job-hint')).to_contain_text('consistent Roblox accounts')
+        expect(page.locator('#job-hint')).to_contain_text('1 available')
+
+    def test_google_pagination(self):
+        page = self.page
+        expect(page.locator('#stat-google')).to_have_text('2')
+        expect(page.locator('#stat-google-note')).to_contain_text('available of 3 total')
+        page.click('[data-page=google]')
+        expect(page.locator('#google-available-big')).to_have_text('2')
+        expect(page.locator('#google-page-stats')).to_contain_text('3 total')
+        expect(page.locator('#google-body')).to_contain_text('newer@example.test')
+        expect(page.locator('#google-page-info')).to_contain_text('Page 1')
+        self.assertTrue(any(q.get('limit') == ['100'] for q in self.google_requests))
+        self.assertFalse(any(q.get('limit') == ['1000'] for q in self.google_requests))
+        with page.expect_request(
+            lambda request: '/api/v1/google-accounts' in request.url
+            and parse_qs(urlparse(request.url).query).get('before') == ['older-token']
+        ):
+            page.click('#google-older')
+        expect(page.locator('#google-body')).to_contain_text('older@example.test')
+        expect(page.locator('#google-page-info')).to_contain_text('Page 2')
+        page.click('#google-newer')
+        expect(page.locator('#google-body')).to_contain_text('newer@example.test')
+        expect(page.locator('#google-page-info')).to_contain_text('Page 1')
+
+    def test_roblox_export_box(self):
+        page = self.page
+        page.click('[data-page=import]')
+        self.assertEqual(page.locator('#roblox-import-state').input_value(), 'harvested')
+        page.select_option('#roblox-import-state', 'persistent')
+        self.assertEqual(self.bulk_requests, [])
+        page.click('[data-page=roblox]')
+        self.assertEqual(page.locator('#roblox-body').count(), 0)
+        self.assertEqual(page.locator('#roblox-export-state').input_value(), 'harvested')
+        expect(page.locator('#roblox-export-text')).to_have_value('box-user:matkhau:box-cookie\n')
+        expect(page.locator('#roblox-export-msg')).to_contain_text('Loaded 1 row')
+        self.assertEqual(page.locator('#roblox-archive-text').input_value(), '')
+        self.assertFalse(any(q.get('archived') == ['true'] for q in self.bulk_requests))
+        with page.expect_request(
+            lambda request: '/api/v1/roblox-accounts/bulk' in request.url
+            and parse_qs(urlparse(request.url).query).get('state') == ['persistent']
+            and parse_qs(urlparse(request.url).query).get('archived') != ['true']
+        ) as request_info:
+            page.select_option('#roblox-export-state', 'persistent')
+        self.assertEqual(parse_qs(urlparse(request_info.value.url).query).get('state'), ['persistent'])
+        expect(page.locator('#roblox-export-msg')).to_contain_text('Loaded 1 row')
+        self.assertIsNone(page.locator('#roblox-export-download').get_attribute('href'))
+        with page.expect_download() as download_info:
+            page.click('#roblox-export-download')
+        download = download_info.value
+        self.assertEqual(download.suggested_filename, 'roblox-accounts.txt')
+        expect(page.locator('#roblox-export-msg')).to_contain_text('Downloaded 1 row')
+        self.assertTrue(any(q.get('archive') == ['true'] and q.get('state') == ['persistent'] for q in self.bulk_requests))
+        self.assertEqual(page.locator('#roblox-archive-text').input_value(), '')
+        page.click('#roblox-archive-load')
+        expect(page.locator('#roblox-archive-text')).to_have_value('archived-user:matkhau:archived-cookie\n')
+        expect(page.locator('#roblox-archive-msg')).to_contain_text('Loaded 1 archived row')
+
+    def test_download_tab(self):
+        page = self.page
+        page.click('[data-page=download]')
+        expect(page.locator('#page-download')).to_be_visible()
+        self.assertEqual(page.locator('.download-row').count(), 2)
+        links = page.locator('.download-row a').evaluate_all(
+            'nodes => nodes.map(node => [node.textContent, node.getAttribute("href"), node.target])'
+        )
+        self.assertEqual(links, [
+            ['Download Runner', 'https://gofile.io/d/44IXD8VD', '_blank'],
+            ['Hướng dẫn chạy runner', 'https://vtask.fun/bRkhfy', '_blank'],
+            ['Download Bypass cookie', 'https://gofile.io/d/VHpGm3ng', '_blank'],
+            ['Hướng dẫn sử dụng', 'https://vtask.fun/HZcE03', '_blank'],
+        ])
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+
+    def test_empty_google_accounts(self):
+        page = self.page
+        page.click('[data-page=google]')
+        expect(page.locator('#page-google')).to_be_visible()
+        page.once('dialog', lambda dialog: dialog.accept())
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v1/google-accounts/empty') and request.method == 'POST'
+        ):
+            page.click('#empty-google')
+        expect(page.locator('#toast')).to_contain_text('Archived')
+
+    def test_failed_refresh(self):
+        self.failed = True
+        self.page.click('#refresh')
+        self.page.wait_for_selector('#server-state.warn, #server-state.bad')
+        self.assertNotEqual(self.page.inner_text('#toast'), 'Refreshed.')
+        expect(self.page.locator('#server-state')).to_contain_text('Last updated')
+        self.failed = False
+        self.page.click('#refresh')
+        expect(self.page.locator('#server-state.ok')).to_be_visible()
+
+    def test_navigation(self):
+        page = self.page
+        page.click('[data-page=proxies]')
+        expect(page).to_have_url(re.compile('#proxies$'), timeout=1500)
+        page.reload()
+        expect(page.locator('[aria-current=page]')).to_have_text('Proxies')
+        page.go_back()
+        expect(page.locator('#page-overview')).to_be_visible()
+        page.go_forward()
+        expect(page.locator('#page-proxies')).to_be_visible()
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+
+    def test_responsive_overview(self):
+        page = self.page
+        for width in (320, 360, 390, 768, 900, 1920):
+            with self.subTest(width=width):
+                page.set_viewport_size({'width': width, 'height': 800})
+                self.assertEqual(page.locator('.brand').bounding_box()['x'],
+                                 page.locator('h1:visible').bounding_box()['x'])
+                self.assertLess(page.locator('#stats').bounding_box()['y'], 350)
+                self.assertTrue(page.evaluate('''() => {
+                    const cards = [...document.querySelectorAll('.stat')];
+                    const last = cards.at(-1);
+                    return getComputedStyle(last).fontFamily === getComputedStyle(document.body).fontFamily
+                        && last.getBoundingClientRect().right >= document.querySelector('#stats').getBoundingClientRect().right - 1
+                        && document.documentElement.scrollWidth <= innerWidth;
+                }'''))
+
+    def test_control_boundaries(self):
+        page = self.page
+        page.click('[data-page=proxies]')
+        self.assertTrue(page.locator('#proxy-bulk-duplicates').is_checked())
+        for scheme in ('light', 'dark'):
+            with self.subTest(scheme=scheme):
+                page.emulate_media(color_scheme=scheme)
+                colors = page.locator('.search:visible').evaluate('''node => {
+                    const style = getComputedStyle(node);
+                    return [style.borderColor, style.backgroundColor];
+                }''')
+                low, high = sorted(map(luminance, colors))
+                self.assertGreaterEqual((high + .05) / (low + .05), 3)
+                box = page.locator('#proxy-bulk-duplicates').bounding_box()
+                self.assertEqual(box['width'], box['height'])
+
+    def test_contrast(self):
+        for scheme in ('light', 'dark'):
+            self.page.emulate_media(color_scheme=scheme)
+            for selector in ('.btn.primary', '.toast.bad'):
+                with self.subTest(scheme=scheme, selector=selector):
+                    colors = self.page.evaluate('''selector => {
+                        const node = document.createElement('button');
+                        node.className = selector.slice(1).replace('.', ' ');
+                        document.body.append(node);
+                        const style = getComputedStyle(node);
+                        const colors = [style.color, style.backgroundColor];
+                        node.remove();
+                        return colors;
+                    }''', selector)
+                    low, high = sorted(map(luminance, colors))
+                    self.assertGreaterEqual((high + .05) / (low + .05), 4.5)
+
+
+if __name__ == '__main__':
+    unittest.main()

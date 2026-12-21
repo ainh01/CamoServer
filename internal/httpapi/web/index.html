@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Camoucat Control</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230c0e0c'/%3E%3Cpath d='M4 13V4l5 4h6l5-4v9a8 8 0 0 1-16 0ZM9 13v1m6-1v1' stroke='%23e3b341' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+    <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 13V4l5 4h6l5-4v9a8 8 0 0 1-16 0ZM9 13v1m6-1v1"/>
+        </svg>
+        <span class="brand-block">
+            <span class="brand-name">Camoucat</span>
+            <span class="brand-kicker">control server</span>
+        </span>
+    </div>
+    <div class="topbar-right">
+        <span class="server-state" id="server-state" role="status" title="Control server status">
+            <span class="dot" id="server-dot"></span>
+            <span id="server-state-text">Checking server…</span>
+        </span>
+        <button class="btn secondary" id="refresh" type="button">Refresh</button>
+    </div>
+</header>
+
+<nav class="tabs" id="tabs" aria-label="Sections">
+    <button class="tab active" type="button" data-page="overview">Overview</button>
+    <button class="tab" type="button" data-page="jobs">Jobs</button>
+    <button class="tab" type="button" data-page="runners">Runners</button>
+    <button class="tab" type="button" data-page="google">Google accounts</button>
+    <button class="tab" type="button" data-page="proxies">Proxies</button>
+    <button class="tab" type="button" data-page="roblox">Roblox accounts</button>
+    <button class="tab" type="button" data-page="import">Import</button>
+    <button class="tab" type="button" data-page="download">Download</button>
+</nav>
+
+<main>
+    <section class="page" id="page-overview">
+        <div class="page-head">
+            <div>
+                <h1>Overview</h1>
+                <p class="subtitle">Loaded records only, not database totals. Updates every 5 seconds.</p>
+            </div>
+        </div>
+
+        <details class="quick-start">
+            <summary>Quick start</summary>
+            <ol>
+                <li><button class="link" type="button" data-goto="import">Import proxies and Google accounts</button>.</li>
+                <li>Start <strong>Camoucat Runner</strong> on a Windows PC and enter this server's address. All browsers run headless.</li>
+                <li><button class="link" type="button" data-goto="jobs">Create jobs</button>: pick a step and a count; the server takes the next unused accounts by itself.</li>
+                <li><em>Phase 1 + Phase 2 + harvest</em> saves consistent accounts; <em>Phase 1 + Phase 2 + Phase 3 + harvest</em> saves harvested accounts; <em>Phase 3 + harvest</em> upgrades consistent accounts.</li>
+                <li>Download accounts with the export links on the Roblox accounts page.</li>
+            </ol>
+        </details>
+
+        <div class="stats" id="stats">
+            <button class="stat" type="button" data-goto="google">
+                <span class="stat-label">Google accounts</span>
+                <span class="stat-value" id="stat-google">—</span>
+                <span class="stat-note" id="stat-google-note">&nbsp;</span>
+            </button>
+            <button class="stat" type="button" data-goto="roblox">
+                <span class="stat-label">Roblox accounts</span>
+                <span class="stat-value" id="stat-roblox">—</span>
+                <span class="stat-note" id="stat-roblox-note">&nbsp;</span>
+            </button>
+            <button class="stat" type="button" data-goto="proxies">
+                <span class="stat-label">Proxies</span>
+                <span class="stat-value" id="stat-proxies">—</span>
+                <span class="stat-note" id="stat-proxies-note">&nbsp;</span>
+            </button>
+            <button class="stat" type="button" data-goto="runners">
+                <span class="stat-label">Runners</span>
+                <span class="stat-value" id="stat-runners">—</span>
+                <span class="stat-note" id="stat-runners-note">&nbsp;</span>
+            </button>
+            <button class="stat" type="button" data-goto="jobs">
+                <span class="stat-label">Active jobs</span>
+                <span class="stat-value" id="stat-jobs">—</span>
+                <span class="stat-note" id="stat-jobs-note">&nbsp;</span>
+            </button>
+        </div>
+
+        <div class="card">
+            <div class="card-head">
+                <h2>Recent jobs</h2>
+                <button class="btn secondary" type="button" data-goto="jobs">All jobs</button>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Step</th>
+                        <th>Account</th>
+                        <th>State</th>
+                        <th>Runner</th>
+                        <th>Created</th>
+                    </tr>
+                    </thead>
+                    <tbody id="overview-jobs"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-jobs" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Jobs</h1>
+                <p class="subtitle">Pick a step and how many jobs to run. The server picks the next unused accounts and proxies automatically; runner browsers are headless unless the runner's Headful browser option is on.</p>
+            </div>
+        </div>
+
+        <form class="card job-form" id="job-form" autocomplete="off">
+            <h2>Create a job</h2>
+            <div class="form-grid job-grid">
+                <label class="field">
+                    <span>Step</span>
+                    <select id="job-type">
+                        <option value="phase1_phase2_harvest">Phase 1 + Phase 2 + harvest</option>
+                        <option value="phase1_phase2_phase3_harvest" selected>Phase 1 + Phase 2 + Phase 3 + harvest</option>
+                        <option value="phase3_harvest">Phase 3 + harvest</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>Number of jobs</span>
+                    <input id="job-count" type="number" min="1" max="100000" step="1" value="1" inputmode="numeric">
+                </label>
+                <label class="field" id="field-runner">
+                    <span>Runner</span>
+                    <select id="job-runner">
+                        <option value="">Automatic (any runner)</option>
+                    </select>
+                </label>
+            </div>
+            <p class="hint" id="job-hint"></p>
+            <details id="job-birthday">
+                <summary>Birthday (optional: blank year is 2008, blank month and day are random)</summary>
+                <div class="form-grid birthday-grid">
+                    <label class="field">
+                        <span>Month</span>
+                        <input id="job-month" type="number" min="1" max="12" inputmode="numeric" placeholder="1–12">
+                    </label>
+                    <label class="field">
+                        <span>Day</span>
+                        <input id="job-day" type="number" min="1" max="31" inputmode="numeric" placeholder="1–31">
+                    </label>
+                    <label class="field">
+                        <span>Year</span>
+                        <input id="job-year" type="number" min="1900" max="2026" inputmode="numeric" placeholder="1900–2026">
+                    </label>
+                    <label class="field">
+                        <span>Gender</span>
+                        <select id="job-gender">
+                            <option value="">Random</option>
+                            <option value="male">Male</option>
+                            <option value="female">Female</option>
+                        </select>
+                    </label>
+                </div>
+            </details>
+            <div class="form-actions">
+                <button class="btn primary" id="job-submit" type="submit">Create job</button>
+                <span class="inline-msg" role="status" id="job-msg"></span>
+            </div>
+        </form>
+
+        <div class="card" id="job-detail" hidden></div>
+
+        <div class="card">
+            <div class="card-head">
+                <h2>All jobs</h2>
+                <div class="page-actions">
+                    <button class="btn secondary" type="button" id="clean-jobs">Clean done jobs</button>
+                    <input class="search" id="search-jobs" type="search" placeholder="Search jobs" aria-label="Search jobs">
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Step</th>
+                        <th>Account</th>
+                        <th>State</th>
+                        <th>Runner</th>
+                        <th>Created</th>
+                        <th>Finished</th>
+                        <th></th>
+                    </tr>
+                    </thead>
+                    <tbody id="jobs-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-runners" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Runners</h1>
+                <p class="subtitle">Runners connect themselves. Jobs are shared evenly across connected runners with free capacity; each runner paces itself by CPU and RAM.</p>
+            </div>
+            <div class="page-actions">
+                <button class="btn secondary" type="button" id="clear-runners">Clear disconnected</button>
+            </div>
+        </div>
+        <div class="card">
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Status</th>
+                        <th>OS</th>
+                        <th>Active jobs</th>
+                        <th>CPU / RAM</th>
+                        <th>Capabilities</th>
+                        <th>Last seen</th>
+                    </tr>
+                    </thead>
+                    <tbody id="runners-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-google" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Google accounts</h1>
+                <p class="subtitle">Passwords stay in the bulk box below; the table never shows them. Available accounts can run Phase 1. <span id="google-page-stats"></span></p>
+            </div>
+            <div class="page-actions">
+                <div class="page-metric">
+                    <span class="page-metric-value" id="google-available-big">—</span>
+                    <span class="page-metric-label">available</span>
+                </div>
+                <button class="btn danger" type="button" id="empty-google">Empty Google accounts</button>
+                <button class="btn secondary" type="button" data-goto="import">Import accounts</button>
+            </div>
+        </div>
+        <form class="card import-form" id="google-bulk" autocomplete="off">
+            <h2>Bulk add or update</h2>
+            <p class="hint">Format: <code>email|password|login URL</code>. An existing email is updated; a new email becomes an available account. State and runner assignments are preserved. No record IDs needed.</p>
+            <label class="field">
+                <span>Google accounts</span>
+                <textarea id="google-bulk-text" rows="7" spellcheck="false" placeholder="person@example.test|password|https://accounts.google.com/"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit">Apply</button>
+                <button class="btn secondary" type="button" id="google-bulk-load">Load all</button>
+                <a class="btn secondary" href="/api/v1/google-accounts/bulk">Download</a>
+                <span class="inline-msg" role="status" id="google-bulk-msg"></span>
+            </div>
+            <pre class="import-errors" id="google-bulk-errors" hidden></pre>
+        </form>
+        <div class="card">
+            <div class="card-head">
+                <h2>Accounts</h2>
+                <div class="filters">
+                    <label class="check"><input type="checkbox" id="google-archived"> Show archived</label>
+                    <input class="search" id="search-google" type="search" placeholder="Filter this page" aria-label="Filter Google accounts on this page">
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Email</th>
+                        <th>State</th>
+                        <th>Runner</th>
+                        <th>Session</th>
+                        <th>Updated</th>
+                        <th></th>
+                    </tr>
+                    </thead>
+                    <tbody id="google-body"></tbody>
+                </table>
+            </div>
+            <div class="form-actions">
+                <button class="btn secondary" type="button" id="google-newer">Newer</button>
+                <button class="btn secondary" type="button" id="google-older">Older</button>
+                <span class="inline-msg" role="status" id="google-page-info"></span>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-proxies" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Proxies</h1>
+                <p class="subtitle">Each new Phase 1 or Phase 3 job takes the next enabled proxy.</p>
+            </div>
+            <div class="page-actions">
+                <button class="btn danger" type="button" id="empty-proxies">Empty proxies</button>
+                <button class="btn secondary" type="button" data-goto="import">Import proxies</button>
+            </div>
+        </div>
+        <form class="card import-form" id="proxy-bulk" autocomplete="off">
+            <h2>Bulk add or update</h2>
+            <p class="hint">One proxy per line. <strong>Keep duplicates</strong> adds every line as a new proxy, even when the same rotating endpoint is already stored. Turn it off to update matching scheme/host/port/username rows and add new ones. No record IDs needed.</p>
+            <label class="field">
+                <span>Proxies</span>
+                <textarea id="proxy-bulk-text" rows="7" spellcheck="false" placeholder="http://user:password@proxy.example.test:8080"></textarea>
+            </label>
+            <label class="field narrow">
+                <span>Type for new lines without a scheme</span>
+                <select id="proxy-bulk-scheme">
+                    <option value="http">HTTP</option>
+                    <option value="socks5">SOCKS5</option>
+                </select>
+            </label>
+            <label class="check">
+                <input type="checkbox" id="proxy-bulk-duplicates" checked>
+                Keep duplicates (add every line)
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit">Apply</button>
+                <button class="btn secondary" type="button" id="proxy-bulk-load">Load all</button>
+                <a class="btn secondary" href="/api/v1/proxies/bulk">Download</a>
+                <span class="inline-msg" role="status" id="proxy-bulk-msg"></span>
+            </div>
+            <pre class="import-errors" id="proxy-bulk-errors" hidden></pre>
+        </form>
+        <div class="card">
+            <div class="card-head">
+                <h2>Proxies</h2>
+                <div class="filters">
+                    <label class="check"><input type="checkbox" id="proxies-archived"> Show archived</label>
+                    <input class="search" id="search-proxies" type="search" placeholder="Search proxies" aria-label="Search proxies">
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Proxy</th>
+                        <th>State</th>
+                        <th>Username</th>
+                        <th>Updated</th>
+                        <th></th>
+                    </tr>
+                    </thead>
+                    <tbody id="proxies-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-roblox" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Roblox accounts</h1>
+                <p class="subtitle">Export harvested and consistent accounts in bulk. Consistent accounts can be upgraded with Phase 3 + harvest; harvested accounts are the finished ones.</p>
+            </div>
+        </div>
+        <div class="card import-form" id="roblox-export">
+            <h2>Export accounts</h2>
+            <p class="hint">Format: <code>username:matkhau:&lt;cookie&gt;</code>. The selected state loads automatically. Downloading saves the box and moves those accounts to the archive.</p>
+            <label class="field narrow">
+                <span>State</span>
+                <select id="roblox-export-state">
+                    <option value="harvested">Harvested</option>
+                    <option value="persistent">Consistent</option>
+                    <option value="">All states</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Roblox accounts</span>
+                <textarea id="roblox-export-text" rows="12" readonly spellcheck="false" placeholder="username:matkhau:&lt;cookie&gt;"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn secondary" type="button" id="roblox-export-load">Load</button>
+                <button class="btn primary" type="button" id="roblox-export-download">Download</button>
+                <span class="inline-msg" role="status" id="roblox-export-msg"></span>
+            </div>
+        </div>
+        <div class="card import-form" id="roblox-archive">
+            <h2>Archived accounts</h2>
+            <p class="hint">Downloaded accounts are kept here. This box does not load automatically. Clean Roblox cookies clears cookies on archived accounts only and keeps the rows.</p>
+            <label class="field">
+                <span>Archived accounts</span>
+                <textarea id="roblox-archive-text" rows="8" readonly spellcheck="false" placeholder="username:matkhau:&lt;cookie&gt;"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn secondary" type="button" id="roblox-archive-load">Load archived</button>
+                <button class="btn secondary" type="button" id="roblox-archive-clean">Clean Roblox cookies</button>
+                <span class="inline-msg" role="status" id="roblox-archive-msg"></span>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-import" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Import</h1>
+                <p class="subtitle">Paste one row per line. Imported values are stored on the server and hidden afterwards.</p>
+            </div>
+        </div>
+
+        <form class="card import-form" id="import-google" autocomplete="off">
+            <h2>Google accounts</h2>
+            <p class="hint">Format: <code>email|password|login URL</code>. Each line becomes an <em>available</em> account.</p>
+            <label class="field">
+                <span>Accounts to import</span>
+                <textarea id="google-import-text" rows="7" spellcheck="false" placeholder="person@example.test|password|https://accounts.google.com/"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit">Import Google accounts</button>
+                <span class="inline-msg" role="status" id="import-google-msg"></span>
+            </div>
+            <pre class="import-errors" id="import-google-errors" hidden></pre>
+        </form>
+
+        <form class="card import-form" id="import-proxies" autocomplete="off">
+            <h2>Proxies</h2>
+            <p class="hint">Lines like <code>host:port</code>, <code>host:port:user:pass</code>, <code>user:pass@host:port</code>, or a full <code>http://</code> / <code>socks5://</code> URL.</p>
+            <label class="field">
+                <span>Proxies to import</span>
+                <textarea id="proxy-import-text" rows="7" spellcheck="false" placeholder="proxy.example.test:8080:user:password"></textarea>
+            </label>
+            <label class="field narrow">
+                <span>Type for lines without a scheme</span>
+                <select id="proxy-import-scheme">
+                    <option value="http">HTTP</option>
+                    <option value="socks5">SOCKS5</option>
+                </select>
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit">Import proxies</button>
+                <span class="inline-msg" role="status" id="import-proxies-msg"></span>
+            </div>
+            <pre class="import-errors" id="import-proxies-errors" hidden></pre>
+        </form>
+
+        <form class="card import-form" id="import-roblox" autocomplete="off">
+            <h2>Roblox accounts</h2>
+            <p class="hint">Format: <code>username:matkhau:&lt;cookie&gt;</code>. Consistent accounts (Phase 1 + Phase 2) can later run Phase 3 + harvest; harvested accounts (Phase 1 + Phase 2 + Phase 3) are finished.</p>
+            <label class="field narrow">
+                <span>Import as</span>
+                <select id="roblox-import-state">
+                    <option value="harvested">Harvested</option>
+                    <option value="persistent">Consistent</option>
+                </select>
+            </label>
+            <label class="field">
+                <span>Accounts to import</span>
+                <textarea id="roblox-import-text" rows="7" spellcheck="false" placeholder="username:matkhau:&lt;cookie&gt;"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit">Import Roblox accounts</button>
+                <span class="inline-msg" role="status" id="import-roblox-msg"></span>
+            </div>
+            <pre class="import-errors" id="import-roblox-errors" hidden></pre>
+        </form>
+    </section>
+
+    <section class="page" id="page-download" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Download</h1>
+                <p class="subtitle">Desktop apps for this server. Download links and guides open on their hosting sites.</p>
+            </div>
+        </div>
+        <div class="card downloads">
+            <article class="download-row">
+                <span class="download-index">01</span>
+                <div>
+                    <h2 class="download-name">Runner</h2>
+                    <div class="form-actions">
+                        <a class="btn primary" href="https://gofile.io/d/44IXD8VD" target="_blank" rel="noopener noreferrer">Download Runner</a>
+                        <a class="btn secondary" href="https://vtask.fun/bRkhfy" target="_blank" rel="noopener noreferrer">Hướng dẫn chạy runner</a>
+                    </div>
+                </div>
+            </article>
+            <article class="download-row">
+                <span class="download-index">02</span>
+                <div>
+                    <h2 class="download-name">Bypass cookie</h2>
+                    <div class="form-actions">
+                        <a class="btn primary" href="https://gofile.io/d/VHpGm3ng" target="_blank" rel="noopener noreferrer">Download Bypass cookie</a>
+                        <a class="btn secondary" href="https://vtask.fun/HZcE03" target="_blank" rel="noopener noreferrer">Hướng dẫn sử dụng</a>
+                    </div>
+                </div>
+            </article>
+        </div>
+    </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
