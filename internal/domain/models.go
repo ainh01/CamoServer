@@ -47,6 +47,13 @@ type RobloxAccount struct {
 	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
 }
 
+type DownloadLink struct {
+	Slot        string    `json:"slot"`
+	DownloadURL string    `json:"download_url"`
+	DocsURL     string    `json:"docs_url"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 type Runner struct {
 	ID            uuid.UUID  `json:"id"`
 	Name          string     `json:"name"`

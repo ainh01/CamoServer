@@ -13,6 +13,8 @@ const state = {
     robloxStats: { total: 0, persistent: 0, harvested: 0, available: 0 },
     proxies: [],
     runners: [],
+    downloadLinks: [],
+    downloadEditing: null,
     detailJobId: null,
     detailEvents: [],
     busy: false,
@@ -202,7 +204,7 @@ async function fetchAll() {
     $("refresh").disabled = true;
     try {
         const cursor = state.googlePage.cursors[state.googlePage.index] || "";
-        const [jobs, google, googleStats, roblox, robloxStats, proxies, runners] = await Promise.all([
+        const [jobs, google, googleStats, roblox, robloxStats, proxies, runners, downloads] = await Promise.all([
             api("/api/v1/jobs?limit=500"),
             fetchGooglePage(cursor),
             api("/api/v1/google-accounts/summary"),
@@ -210,6 +212,7 @@ async function fetchAll() {
             api("/api/v1/roblox-accounts/summary"),
             api("/api/v1/proxies?limit=1000" + archivedQuery("proxies")),
             api("/api/v1/runners"),
+            api("/api/v1/download-links"),
         ]);
         state.jobs = jobs.data.items || [];
         state.google = google.items || [];
@@ -219,6 +222,7 @@ async function fetchAll() {
         state.robloxStats = robloxStats.data || { total: 0, persistent: 0, harvested: 0, available: 0 };
         state.proxies = proxies.data.items || [];
         state.runners = runners.data.items || [];
+        state.downloadLinks = downloads.data.items || [];
         renderAll();
         state.lastLoaded = Date.now();
         setServerState("ok", "Server connected");
@@ -250,6 +254,7 @@ function renderAll() {
     renderOverviewJobs();
     renderJobs();
     renderRunners();
+    renderDownloads();
     renderGoogle();
     renderProxies();
     renderJobFormOptions();
@@ -583,6 +588,120 @@ function renderRunners() {
                 el("td", { text: fmtTime(runner.last_seen_at) }),
             ])
         );
+    }
+}
+
+// ---------------------------------------------------------------- download
+
+const DOWNLOAD_ROWS = [
+    { slot: "runner", name: "Runner", downloadLabel: "Download Runner", docsLabel: "Hướng dẫn chạy runner" },
+    { slot: "bypass", name: "Bypass cookie", downloadLabel: "Download Bypass cookie", docsLabel: "Hướng dẫn sử dụng" },
+];
+
+function renderDownloadEdit(row, link) {
+    const downloadInput = el("input", {
+        type: "url",
+        required: true,
+        spellcheck: "false",
+        value: link.download_url,
+        placeholder: "https://",
+    });
+    const docsInput = el("input", {
+        type: "url",
+        required: true,
+        spellcheck: "false",
+        value: link.docs_url,
+        placeholder: "https://",
+    });
+    const message = el("span", { class: "inline-msg", role: "status" });
+    const save = el("button", { class: "btn primary", type: "submit", text: "Save links" });
+    const cancel = el("button", {
+        class: "btn secondary",
+        type: "button",
+        text: "Cancel",
+        onclick: () => {
+            state.downloadEditing = null;
+            renderDownloads();
+        },
+    });
+    const form = el("form", { class: "download-edit", autocomplete: "off" }, [
+        el("label", { class: "field" }, [el("span", { text: "Download link" }), downloadInput]),
+        el("label", { class: "field" }, [el("span", { text: "Guide link" }), docsInput]),
+        el("div", { class: "form-actions" }, [save, cancel, message]),
+    ]);
+    form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        save.disabled = true;
+        cancel.disabled = true;
+        message.textContent = "Saving…";
+        message.className = "inline-msg";
+        try {
+            const { data } = await api(`/api/v1/download-links/${row.slot}`, {
+                method: "PUT",
+                body: { download_url: downloadInput.value, docs_url: docsInput.value },
+            });
+            const index = state.downloadLinks.findIndex((item) => item.slot === row.slot);
+            if (index >= 0) state.downloadLinks[index] = data;
+            else state.downloadLinks.push(data);
+            state.downloadEditing = null;
+            renderDownloads();
+            toast("Download links updated.");
+        } catch (error) {
+            save.disabled = false;
+            cancel.disabled = false;
+            message.textContent = error.message;
+            message.className = "inline-msg bad";
+        }
+    });
+    return form;
+}
+
+function renderDownloads() {
+    const container = $("download-links");
+    container.replaceChildren();
+    for (const [index, row] of DOWNLOAD_ROWS.entries()) {
+        const link = state.downloadLinks.find((item) => item.slot === row.slot);
+        if (!link) {
+            container.appendChild(el("p", { class: "download-empty", text: `No ${row.name} link configured.` }));
+            continue;
+        }
+        const body = el("div", null, [
+            el("h2", { class: "download-name", text: row.name }),
+        ]);
+        if (state.downloadEditing === row.slot) {
+            body.appendChild(renderDownloadEdit(row, link));
+        } else {
+            body.appendChild(el("div", { class: "form-actions" }, [
+                el("a", {
+                    class: "btn primary",
+                    href: link.download_url,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    text: row.downloadLabel,
+                }),
+                el("a", {
+                    class: "btn secondary",
+                    href: link.docs_url,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    text: row.docsLabel,
+                }),
+                el("button", {
+                    class: "btn secondary",
+                    type: "button",
+                    "aria-label": `Edit ${row.name} links`,
+                    text: "Edit links",
+                    onclick: () => {
+                        state.downloadEditing = row.slot;
+                        renderDownloads();
+                    },
+                }),
+            ]));
+        }
+        container.appendChild(el("article", { class: "download-row" }, [
+            el("span", { class: "download-index", text: String(index + 1).padStart(2, "0") }),
+            body,
+        ]));
     }
 }
 

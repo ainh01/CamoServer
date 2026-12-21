@@ -31,6 +31,7 @@ func New(s *store.Store, hub *runnerhub.Hub, ws *runnerhub.Service) http.Handler
 	mux.HandleFunc("GET /api/v1/runners", a.listRunners)
 	mux.HandleFunc("POST /api/v1/runners/clear-disconnected", a.clearDisconnectedRunners)
 	a.inventoryRoutes(mux)
+	a.downloadRoutes(mux)
 	a.jobRoutes(mux)
 	mux.Handle("GET /", webUI())
 	return mux

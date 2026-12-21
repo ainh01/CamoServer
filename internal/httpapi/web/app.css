@@ -353,6 +353,23 @@ h2::before {
     margin-top: 14px;
 }
 
+.download-edit {
+    display: grid;
+    gap: 12px;
+    margin-top: 14px;
+}
+
+.download-edit .form-actions {
+    margin-top: 0;
+}
+
+.download-empty {
+    margin: 0;
+    padding: 22px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
 .quick-start {
     padding: 0 16px 2px;
     border: 1px solid var(--border);

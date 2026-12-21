@@ -1,4 +1,5 @@
 """Browser checks against embedded assets, with no live API or database."""
+import json
 import re
 import unittest
 from pathlib import Path
@@ -25,6 +26,12 @@ class Dashboard(unittest.TestCase):
         self.failed = False
         self.bulk_requests = []
         self.google_requests = []
+        self.download_links = [
+            {'slot': 'runner', 'download_url': 'https://gofile.io/d/44IXD8VD',
+             'docs_url': 'https://vtask.fun/bRkhfy', 'updated_at': '2026-12-20T18:00:00Z'},
+            {'slot': 'bypass', 'download_url': 'https://gofile.io/d/VHpGm3ng',
+             'docs_url': 'https://vtask.fun/HZcE03', 'updated_at': '2026-12-20T18:00:00Z'},
+        ]
         self.page.route('**/*', self.respond)
         self.page.goto('http://dashboard.test/')
         self.page.wait_for_function('state.lastLoaded > 0 && !state.busy', timeout=3000)
@@ -66,6 +73,14 @@ class Dashboard(unittest.TestCase):
                     'next_cursor': 'older-token',
                 }
             route.fulfill(status=200, json=body)
+        elif path == 'api/v1/download-links':
+            route.fulfill(status=200, json={'items': self.download_links})
+        elif path.startswith('api/v1/download-links/'):
+            slot = path.rsplit('/', 1)[-1]
+            link = next(item for item in self.download_links if item['slot'] == slot)
+            link.update(json.loads(route.request.post_data))
+            link['updated_at'] = '2026-12-21T18:00:00Z'
+            route.fulfill(status=200, json=link)
         elif path.startswith('api/'):
             route.fulfill(status=503 if self.failed else 200, json={'items': []})
         else:
@@ -159,6 +174,37 @@ class Dashboard(unittest.TestCase):
             ['Download Bypass cookie', 'https://gofile.io/d/VHpGm3ng', '_blank'],
             ['Hướng dẫn sử dụng', 'https://vtask.fun/HZcE03', '_blank'],
         ])
+
+        page.get_by_role('button', name='Edit Runner links').click()
+        page.get_by_label('Download link').fill('https://example.test/runner-fixed.zip')
+        page.get_by_label('Guide link').fill('https://example.test/runner-guide')
+        with page.expect_request(
+            lambda request: request.method == 'PUT'
+            and request.url.endswith('/api/v1/download-links/runner')
+        ) as request_info:
+            page.get_by_role('button', name='Save links').click()
+        self.assertEqual(json.loads(request_info.value.post_data), {
+            'download_url': 'https://example.test/runner-fixed.zip',
+            'docs_url': 'https://example.test/runner-guide',
+        })
+        expect(page.locator('#toast')).to_contain_text('Download links updated')
+        expect(page.locator('.download-row').nth(0).locator('a').nth(0)).to_have_attribute(
+            'href', 'https://example.test/runner-fixed.zip')
+        expect(page.locator('.download-row').nth(0).locator('a').nth(1)).to_have_attribute(
+            'href', 'https://example.test/runner-guide')
+
+        page.get_by_role('button', name='Edit Bypass cookie links').click()
+        page.get_by_label('Download link').fill('https://example.test/bypass.zip')
+        page.get_by_label('Guide link').fill('https://example.test/bypass-guide')
+        with page.expect_request(
+            lambda request: request.method == 'PUT'
+            and request.url.endswith('/api/v1/download-links/bypass')
+        ):
+            page.get_by_role('button', name='Save links').click()
+        expect(page.locator('.download-row').nth(1).locator('a').nth(0)).to_have_attribute(
+            'href', 'https://example.test/bypass.zip')
+        expect(page.locator('.download-row').nth(1).locator('a').nth(1)).to_have_attribute(
+            'href', 'https://example.test/bypass-guide')
         self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
 
     def test_empty_google_accounts(self):

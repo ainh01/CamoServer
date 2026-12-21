@@ -151,6 +151,64 @@ func TestStaleHTTPPatch(t *testing.T) {
 	}
 }
 
+func TestDownloadLinks(t *testing.T) {
+	st := testStore(t)
+	handler := httpapi.New(st, nil, nil)
+	type link struct {
+		Slot        string `json:"slot"`
+		DownloadURL string `json:"download_url"`
+		DocsURL     string `json:"docs_url"`
+		UpdatedAt   string `json:"updated_at"`
+	}
+	type linksResponse struct {
+		Items []link `json:"items"`
+	}
+	links := func() []link {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/download-links", nil))
+		var body linksResponse
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("list download links: %d %s", w.Code, w.Body.String())
+		}
+		return body.Items
+	}
+
+	items := links()
+	if len(items) != 2 || items[0].Slot != "runner" || items[1].Slot != "bypass" ||
+		items[0].DownloadURL != "https://gofile.io/d/44IXD8VD" || items[1].DocsURL != "https://vtask.fun/HZcE03" {
+		t.Fatalf("unexpected seeded download links: %#v", items)
+	}
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/download-links/runner",
+		strings.NewReader(`{"download_url":" https://example.test/runner.zip ","docs_url":"https://example.test/runner-guide"}`)))
+	var updated link
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &updated) != nil ||
+		updated.DownloadURL != "https://example.test/runner.zip" || updated.UpdatedAt == "" {
+		t.Fatalf("update runner link: %d %s", w.Code, w.Body.String())
+	}
+	items = links()
+	if items[0].DownloadURL != "https://example.test/runner.zip" || items[1].DownloadURL != "https://gofile.io/d/VHpGm3ng" {
+		t.Fatalf("download links were not persisted: %#v", items)
+	}
+
+	for path, body := range map[string]string{
+		"/api/v1/download-links/bypass":  `{"download_url":"ftp://example.test/app","docs_url":"https://example.test/guide"}`,
+		"/api/v1/download-links/unknown": `{"download_url":"https://example.test/app","docs_url":"https://example.test/guide"}`,
+	} {
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest("PUT", path, strings.NewReader(body)))
+		want := http.StatusBadRequest
+		if strings.HasSuffix(path, "unknown") {
+			want = http.StatusNotFound
+		}
+		if w.Code != want {
+			t.Fatalf("PUT %s: got %d, want %d: %s", path, w.Code, want, w.Body.String())
+		}
+	}
+}
+
 func TestCleanDoneJobs(t *testing.T) {
 	st := testStore(t)
 	server := httptest.NewServer(httpapi.New(st, nil, nil))

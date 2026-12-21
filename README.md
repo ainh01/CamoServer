@@ -111,8 +111,9 @@ everyday workflow without using the API directly:
   accounts.
 - **Import** remains an add-only JSON path for smaller imports; Roblox import
   can mark rows as harvested or consistent.
-- **Download** links to the Runner and Bypass cookie apps and their guides. The
-  links open on the hosting sites.
+- **Download** links to the Runner and Bypass cookie apps and their guides. Each
+  row has **Edit links** to change only its download and guide URLs; saved links
+  persist on the server. The links open on the hosting sites.
 
 Runner browsers are headless by default; the runner's Headful browser checkbox
 opens a visible window for its jobs.
@@ -256,6 +257,16 @@ Bulk editing formats (`POST .../bulk`, `GET .../bulk`):
 
 A hidden runner reappears when it registers again. Its runner record and job
 history are kept.
+
+### Download links
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/v1/download-links` | List the Runner and Bypass cookie download rows |
+| `PUT` | `/api/v1/download-links/{slot}` | Replace the download and guide URLs for `runner` or `bypass` |
+
+Both URLs must be nonempty `http` or `https` URLs. The row names and the two
+slots are fixed; only the download and guide URLs can change.
 
 ### Jobs
 

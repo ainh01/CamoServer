@@ -137,6 +137,34 @@ func validPort(value string) bool {
 	return err == nil && port >= 1 && port <= 65535
 }
 
+const maxDownloadLinkLength = 2048
+
+func ValidateDownloadLink(link DownloadLink) (DownloadLink, error) {
+	var err error
+	if link.DownloadURL, err = validateDownloadURL("download URL", link.DownloadURL); err != nil {
+		return DownloadLink{}, err
+	}
+	if link.DocsURL, err = validateDownloadURL("guide URL", link.DocsURL); err != nil {
+		return DownloadLink{}, err
+	}
+	return link, nil
+}
+
+func validateDownloadURL(label, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("%s is required", label)
+	}
+	if len(value) > maxDownloadLinkLength {
+		return "", fmt.Errorf("%s must be at most %d characters", label, maxDownloadLinkLength)
+	}
+	u, err := url.Parse(value)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || hasControl(value) {
+		return "", fmt.Errorf("%s must be an http or https URL", label)
+	}
+	return value, nil
+}
+
 func hasControl(value string) bool {
 	return strings.IndexFunc(value, unicode.IsControl) >= 0
 }
