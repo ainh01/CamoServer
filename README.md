@@ -12,7 +12,7 @@ an untrusted network.
 ## Run with Docker Compose
 
 ```sh
-docker compose -f server/compose.yaml up -d --build
+docker compose up -d --build
 ```
 
 The server listens on `:3323` inside the container and Compose publishes it on
@@ -46,6 +46,12 @@ Validate and reload Caddy, then check the proxied endpoint:
 caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
 curl -fsS https://regacc.autos/healthz
+```
+
+If Caddy runs in Docker instead of systemd, reload that container:
+
+```sh
+docker exec caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
 Caddy proxies the Runner WebSocket on the same block. Point the Runner at
@@ -125,8 +131,9 @@ Roblox or proxy records). If a refresh fails, the header shows the last
 successful update time or indicates that no data loaded.
 
 With Python Playwright and its Chromium browser installed, run
-`python tests/test_dashboard.py` from `server/` to check navigation, refresh
-feedback and theme contrast against mocked responses. No database is required.
+`python tests/test_dashboard.py` from the repository root to check navigation,
+refresh feedback and theme contrast against mocked responses. No database is
+required.
 
 ## API
 
@@ -450,7 +457,7 @@ parallel against one database. The Docker build compiles the server; it does
 not run tests. Run the database-free tests separately:
 
 ```sh
-docker run --rm -v "$PWD/server:/src" -w /src golang:1.24-alpine \
+docker run --rm -v "$PWD:/src" -w /src golang:1.24-alpine \
   sh -c 'go vet ./... && go test ./internal/domain ./internal/runnerhub'
 ```
 
@@ -459,7 +466,7 @@ For the database and end-to-end suites, start a disposable PostgreSQL and run:
 ```sh
 docker run --rm --network camoucat-server-test-net \
   -e TEST_DATABASE_URL='postgres://camoucat:camoucat@camoucat-server-test-db:5432/camoucat_test?sslmode=disable' \
-  -v "$PWD/server:/src" -w /src golang:1.24-alpine \
+  -v "$PWD:/src" -w /src golang:1.24-alpine \
   go test ./... -v
 ```
 
