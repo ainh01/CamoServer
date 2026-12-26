@@ -36,6 +36,7 @@ type GoogleAccount struct {
 type RobloxAccount struct {
 	ID              uuid.UUID  `json:"id"`
 	Username        *string    `json:"username,omitempty"`
+	Password        *string    `json:"password,omitempty"`
 	Cookie          string     `json:"cookie,omitempty"`
 	State           string     `json:"state"`
 	GoogleAccountID *uuid.UUID `json:"google_account_id,omitempty"`
@@ -45,6 +46,17 @@ type RobloxAccount struct {
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
 	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+}
+
+type Loop struct {
+	ID                uuid.UUID  `json:"id"`
+	JobCount          int        `json:"job_count"`
+	IntervalMinutes   int        `json:"interval_minutes"`
+	RequestedRunnerID *uuid.UUID `json:"requested_runner_id,omitempty"`
+	NextRunAt         time.Time  `json:"next_run_at"`
+	LastRunAt         *time.Time `json:"last_run_at,omitempty"`
+	StoppedAt         *time.Time `json:"stopped_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
 }
 
 type DownloadLink struct {
@@ -105,7 +117,7 @@ type JobEvent struct {
 
 func ValidJobType(value string) bool {
 	switch value {
-	case "phase1", "phase2", "phase3_harvest", "phase2_phase3_harvest", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest":
+	case "phase1", "phase2", "phase3_harvest", "phase2_phase3_harvest", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest", "phase1_phase2":
 		return true
 	}
 	return false

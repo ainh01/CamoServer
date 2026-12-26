@@ -103,10 +103,15 @@ func ParseProxyLine(row, defaultScheme string) (Proxy, error) {
 func ParseHarvestLine(row string) (RobloxAccount, error) {
 	row = strings.TrimSpace(row)
 	parts := strings.SplitN(row, ":", 3)
-	if len(parts) != 3 || parts[0] == "" || parts[1] != "matkhau" || parts[2] == "" || hasControl(row) {
-		return RobloxAccount{}, fmt.Errorf("expected username:matkhau:<cookie>")
+	if len(parts) != 3 || parts[0] == "" || parts[2] == "" || hasControl(row) {
+		return RobloxAccount{}, fmt.Errorf("expected username:password:<cookie>")
 	}
-	return RobloxAccount{Username: &parts[0], Cookie: parts[2], State: "harvested"}, nil
+	var password *string
+	if parts[1] != "" {
+		value := parts[1]
+		password = &value
+	}
+	return RobloxAccount{Username: &parts[0], Password: password, Cookie: parts[2], State: "harvested"}, nil
 }
 
 func ValidateProxy(p Proxy) (Proxy, error) {

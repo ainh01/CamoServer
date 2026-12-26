@@ -6,6 +6,7 @@ const POLL_MS = 5000;
 const state = {
     page: "overview",
     jobs: [],
+    loops: [],
     google: [],
     googleStats: { total: 0, available: 0, phase1_ready: 0 },
     googlePage: { index: 0, cursors: [null], nextCursor: "", limit: 100, loading: false },
@@ -133,6 +134,8 @@ function jobLabel(type) {
             return "Phase 1 + Phase 2 + harvest";
         case "phase1_phase2_phase3_harvest":
             return "Phase 1 + Phase 2 + Phase 3 + harvest";
+        case "phase1_phase2":
+            return "Phase 1 + Phase 2 (no harvest)";
         default:
             return type || "Job";
     }
@@ -143,7 +146,7 @@ function stateBadge(value) {
     let tone = "";
     if (["succeeded", "available", "connected", "phase1_ready", "harvested"].includes(state)) tone = "ok";
     else if (["failed", "disabled", "disconnected", "canceled"].includes(state)) tone = "bad";
-    else if (["queued", "assigned", "running", "reserved", "persistent"].includes(state)) tone = "warn";
+    else if (["queued", "assigned", "running", "reserved", "persistent", "looping"].includes(state)) tone = "warn";
     else if (state === "used") tone = "info";
     const label = state === "persistent" ? "consistent" : state.replace(/_/g, " ");
     return el("span", { class: `badge ${tone}`, text: label });
@@ -204,8 +207,9 @@ async function fetchAll() {
     $("refresh").disabled = true;
     try {
         const cursor = state.googlePage.cursors[state.googlePage.index] || "";
-        const [jobs, google, googleStats, roblox, robloxStats, proxies, runners, downloads] = await Promise.all([
+        const [jobs, loops, google, googleStats, roblox, robloxStats, proxies, runners, downloads] = await Promise.all([
             api("/api/v1/jobs?limit=500"),
+            api("/api/v1/loops"),
             fetchGooglePage(cursor),
             api("/api/v1/google-accounts/summary"),
             api("/api/v1/roblox-accounts?limit=1000"),
@@ -215,6 +219,7 @@ async function fetchAll() {
             api("/api/v1/download-links"),
         ]);
         state.jobs = jobs.data.items || [];
+        state.loops = loops.data.items || [];
         state.google = google.items || [];
         state.googlePage.nextCursor = google.next_cursor || "";
         state.googleStats = googleStats.data || { total: 0, available: 0, phase1_ready: 0 };
@@ -253,11 +258,13 @@ function renderAll() {
     renderStats();
     renderOverviewJobs();
     renderJobs();
+    renderLoops();
     renderRunners();
     renderDownloads();
     renderGoogle();
     renderProxies();
     renderJobFormOptions();
+    renderLoopFormOptions();
     if (state.detailJobId) renderDetail();
 }
 
@@ -368,21 +375,117 @@ function renderJobs() {
     }
 }
 
-function renderJobFormOptions() {
-    const type = $("job-type").value;
-    const runnerSelect = $("job-runner");
+// ---------------------------------------------------------------- looping
 
-    const keepRunner = runnerSelect.value;
-    runnerSelect.replaceChildren(el("option", { value: "", text: "Automatic (any runner)" }));
+function renderLoops() {
+    const body = $("loops-body");
+    body.replaceChildren();
+    if (!state.loops.length) {
+        body.appendChild(emptyRow(8, "No loops yet. Create one above."));
+        return;
+    }
+    for (const loop of state.loops) {
+        const active = !loop.stopped_at;
+        const actions = active
+            ? el("button", {
+                  class: "btn danger small",
+                  type: "button",
+                  text: "Stop",
+                  onclick: () => stopLoop(loop.id),
+              })
+            : null;
+        body.appendChild(
+            el("tr", null, [
+                el("td", { text: jobLabel("phase1_phase2") }),
+                el("td", { text: String(loop.job_count) }),
+                el("td", { text: `${loop.interval_minutes} min` }),
+                el("td", { text: loop.requested_runner_id ? runnerName(loop.requested_runner_id) : "Automatic" }),
+                el("td", { text: active ? fmtTime(loop.next_run_at) : "—" }),
+                el("td", { text: fmtTime(loop.last_run_at) }),
+                el("td", null, active
+                    ? el("span", { class: "badge warn", text: "looping" })
+                    : el("span", { class: "badge", text: "stopped" })),
+                el("td", null, actions ? el("div", { class: "row-actions" }, [actions]) : null),
+            ])
+        );
+    }
+}
+
+function updateLoopSubmit() {
+    const count = Number.parseInt($("loop-count").value, 10);
+    const interval = Number.parseInt($("loop-interval").value, 10);
+    const ok = Number.isInteger(count) && count >= 1 && count <= 100000
+        && Number.isInteger(interval) && interval >= 1 && interval <= 10080;
+    $("loop-submit").disabled = !ok;
+    const googleAvailable = (Number(state.googleStats.available) || 0).toLocaleString();
+    const taken = ok
+        ? `${count.toLocaleString()} Google account${count === 1 ? "" : "s"}`
+        : "a set of available Google accounts";
+    $("loop-hint").textContent =
+        `Takes ${taken} (${googleAvailable} available now) and reuses the same accounts every cycle. Each cycle adds one normal Phase 1 + Phase 2 job per account.`;
+}
+
+function renderLoopFormOptions() {
+    fillRunnerSelect($("loop-runner"));
+    updateLoopSubmit();
+}
+
+async function submitLoop(event) {
+    event.preventDefault();
+    const count = Number.parseInt($("loop-count").value, 10);
+    const interval = Number.parseInt($("loop-interval").value, 10);
+    if (!Number.isInteger(count) || count < 1 || count > 100000) {
+        return toast("Jobs per cycle must be between 1 and 100000.", true);
+    }
+    if (!Number.isInteger(interval) || interval < 1 || interval > 10080) {
+        return toast("Interval must be between 1 and 10080 minutes.", true);
+    }
+    const body = { job_count: count, interval_minutes: interval };
+    const runner = $("loop-runner").value;
+    if (runner) body.requested_runner_id = runner;
+    const msg = $("loop-msg");
+    msg.textContent = "Starting…";
+    msg.className = "inline-msg";
+    try {
+        const { data } = await api("/api/v1/loops", { method: "POST", body });
+        msg.textContent = `Loop started: ${data.job_count} job${data.job_count === 1 ? "" : "s"} every ${data.interval_minutes} minutes.`;
+        msg.className = "inline-msg ok";
+        toast("Loop started.");
+        await fetchAll();
+    } catch (error) {
+        msg.textContent = error.message;
+        msg.className = "inline-msg bad";
+    }
+}
+
+async function stopLoop(id) {
+    if (!confirm("Stop this loop? No new jobs will be added. Jobs already created keep running.")) return;
+    try {
+        await api(`/api/v1/loops/${id}/stop`, { method: "POST" });
+        toast("Loop stopped.");
+        await fetchAll();
+    } catch (error) {
+        toast(error.message, true);
+    }
+}
+
+function fillRunnerSelect(select) {
+    const keepRunner = select.value;
+    select.replaceChildren(el("option", { value: "", text: "Automatic (any runner)" }));
     for (const runner of state.runners) {
-        runnerSelect.appendChild(
+        select.appendChild(
             el("option", {
                 value: runner.id,
                 text: `${runner.name}${runner.connected ? "" : " (offline)"}`,
             })
         );
     }
-    if (state.runners.some((r) => r.id === keepRunner)) runnerSelect.value = keepRunner;
+    if (state.runners.some((r) => r.id === keepRunner)) select.value = keepRunner;
+}
+
+function renderJobFormOptions() {
+    const type = $("job-type").value;
+    fillRunnerSelect($("job-runner"));
 
     const needsRoblox = type === "phase3_harvest";
     $("job-birthday").hidden = type === "phase1_phase2_harvest";
@@ -393,11 +496,11 @@ function renderJobFormOptions() {
         hint = `Uses available Google accounts (${googleAvailable} available). Signs in, reaches Roblox, saves each account as consistent.`;
     }
     if (type === "phase1_phase2_phase3_harvest") {
-        hint = `Uses available Google accounts (${googleAvailable} available). Signs in, reaches Roblox, creates the account and saves it as harvested.`;
+        hint = `Uses available Google accounts (${googleAvailable} available). Signs in, reaches Roblox, upgrades the account through the Roblox API, sets its password and saves it as harvested.`;
     }
     if (type === "phase3_harvest") {
         const consistentAvailable = (Number(state.robloxStats.available) || 0).toLocaleString();
-        hint = `Uses consistent Roblox accounts (${consistentAvailable} available). Opens each with its saved Phase 2 cookie, fills the birthday form, creates the account and saves it as harvested.`;
+        hint = `Uses consistent Roblox accounts (${consistentAvailable} available). Opens each with its saved Phase 2 cookie, upgrades it through the Roblox API, sets its password and saves it as harvested.`;
     }
     $("job-hint").textContent = hint;
     updateJobSubmit();
@@ -423,11 +526,9 @@ async function submitJob(event) {
         const month = $("job-month").value.trim();
         const day = $("job-day").value.trim();
         const year = $("job-year").value.trim();
-        const gender = $("job-gender").value;
         if (month) body.payload.phase3_birth_month = month;
         if (day) body.payload.phase3_birth_day = day;
         if (year) body.payload.phase3_birth_year = year;
-        if (gender) body.payload.phase3_gender = gender;
     }
     const msg = $("job-msg");
     msg.textContent = "Creating…";
@@ -1153,11 +1254,13 @@ async function fetchLive() {
     const wasActive = hasActiveJobs();
     state.busy = true;
     try {
-        const [jobs, runners] = await Promise.all([
+        const [jobs, loops, runners] = await Promise.all([
             api("/api/v1/jobs?limit=500"),
+            api("/api/v1/loops"),
             api("/api/v1/runners"),
         ]);
         state.jobs = jobs.data.items || [];
+        state.loops = loops.data.items || [];
         state.runners = runners.data.items || [];
         const nowActive = hasActiveJobs();
         let refreshedPage = null;
@@ -1169,8 +1272,10 @@ async function fetchLive() {
         renderStats();
         renderOverviewJobs();
         renderJobs();
+        renderLoops();
         renderRunners();
         renderJobFormOptions();
+        renderLoopFormOptions();
         if (refreshedPage === "proxies") renderProxies();
         if (state.detailJobId && ["queued", "assigned", "running"].includes((state.detailJob || {}).state)) {
             await loadDetail();
@@ -1197,6 +1302,9 @@ function wire() {
     $("job-type").addEventListener("change", renderJobFormOptions);
     $("job-count").addEventListener("input", updateJobSubmit);
     $("job-form").addEventListener("submit", submitJob);
+    $("loop-count").addEventListener("input", updateLoopSubmit);
+    $("loop-interval").addEventListener("input", updateLoopSubmit);
+    $("loop-form").addEventListener("submit", submitLoop);
 
     for (const kind of ["jobs", "google", "proxies"]) {
         $(`search-${kind}`).addEventListener("input", (event) => {
@@ -1306,6 +1414,7 @@ function wire() {
 
 wire();
 renderJobFormOptions();
+renderLoopFormOptions();
 history.scrollRestoration = "manual";
 const restorePage = () => setPage(location.hash.slice(1), false);
 window.addEventListener("hashchange", restorePage);

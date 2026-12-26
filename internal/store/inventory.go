@@ -223,15 +223,15 @@ func (s *Store) ArchiveGoogle(ctx context.Context, id uuid.UUID, restore bool) e
 
 func scanRoblox(row pgx.Row) (domain.RobloxAccount, error) {
 	var a domain.RobloxAccount
-	err := row.Scan(&a.ID, &a.Username, &a.Cookie, &a.State, &a.GoogleAccountID, &a.Phase2JobID, &a.Phase3JobID, &a.HarvestText, &a.CreatedAt, &a.UpdatedAt, &a.DeletedAt)
+	err := row.Scan(&a.ID, &a.Username, &a.Password, &a.Cookie, &a.State, &a.GoogleAccountID, &a.Phase2JobID, &a.Phase3JobID, &a.HarvestText, &a.CreatedAt, &a.UpdatedAt, &a.DeletedAt)
 	return a, isNotFound(err)
 }
 
-const robloxColumns = `id,username,cookie,state,google_account_id,phase2_job_id,phase3_job_id,harvest_text,created_at,updated_at,deleted_at`
+const robloxColumns = `id,username,password,cookie,state,google_account_id,phase2_job_id,phase3_job_id,harvest_text,created_at,updated_at,deleted_at`
 
 func (s *Store) CreateRoblox(ctx context.Context, a domain.RobloxAccount) (domain.RobloxAccount, error) {
 	a.ID = uuid.New()
-	err := s.DB.QueryRow(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state,harvest_text) VALUES($1,$2,$3,$4,$5) RETURNING created_at,updated_at`, a.ID, a.Username, a.Cookie, a.State, a.HarvestText).Scan(&a.CreatedAt, &a.UpdatedAt)
+	err := s.DB.QueryRow(ctx, `INSERT INTO roblox_accounts(id,username,password,cookie,state,harvest_text) VALUES($1,$2,$3,$4,$5,$6) RETURNING created_at,updated_at`, a.ID, a.Username, a.Password, a.Cookie, a.State, a.HarvestText).Scan(&a.CreatedAt, &a.UpdatedAt)
 	return a, err
 }
 func (s *Store) GetRoblox(ctx context.Context, id uuid.UUID) (domain.RobloxAccount, error) {
@@ -292,17 +292,17 @@ func (s *Store) ListRoblox(ctx context.Context, state string, includeArchived bo
 	return out, rows.Err()
 }
 func (s *Store) UpdateRoblox(ctx context.Context, a domain.RobloxAccount) (domain.RobloxAccount, error) {
-	return checkedEdit(scanRoblox(s.DB.QueryRow(ctx, `UPDATE roblox_accounts SET username=$2,cookie=$3,harvest_text=$4
-		WHERE id=$1 AND deleted_at IS NULL AND updated_at=$5 RETURNING `+robloxColumns,
-		a.ID, a.Username, a.Cookie, a.HarvestText, a.UpdatedAt)))
+	return checkedEdit(scanRoblox(s.DB.QueryRow(ctx, `UPDATE roblox_accounts SET username=$2,password=$3,cookie=$4,harvest_text=$5
+		WHERE id=$1 AND deleted_at IS NULL AND updated_at=$6 RETURNING `+robloxColumns,
+		a.ID, a.Username, a.Password, a.Cookie, a.HarvestText, a.UpdatedAt)))
 }
 func (s *Store) ArchiveRoblox(ctx context.Context, id uuid.UUID, restore bool) error {
 	return archive(ctx, s.DB, "roblox_accounts", id, restore)
 }
 func (s *Store) CleanArchivedRobloxCookies(ctx context.Context) (int64, error) {
 	tag, err := s.DB.Exec(ctx, `UPDATE roblox_accounts
-		SET cookie='', harvest_text=NULL, updated_at=now()
-		WHERE deleted_at IS NOT NULL AND (cookie <> '' OR harvest_text IS NOT NULL)`)
+		SET cookie='', password=NULL, harvest_text=NULL, updated_at=now()
+		WHERE deleted_at IS NOT NULL AND (cookie <> '' OR password IS NOT NULL OR harvest_text IS NOT NULL)`)
 	if err != nil {
 		return 0, err
 	}

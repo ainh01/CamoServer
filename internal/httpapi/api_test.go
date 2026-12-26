@@ -324,6 +324,67 @@ func TestGooglePageCursorAndSummary(t *testing.T) {
 	}
 }
 
+func TestLoopAPIBindsReusesAndReleasesAccounts(t *testing.T) {
+	st := testStore(t)
+	handler := httpapi.New(st, nil, nil)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	if code := postJSON(t, server.URL+"/api/v1/proxies", map[string]any{"scheme": "http", "host": "loop-api.test", "port": 8080}, nil); code != http.StatusCreated {
+		t.Fatalf("create proxy status %d", code)
+	}
+	for _, email := range []string{"loopapi1@example.test", "loopapi2@example.test"} {
+		if code := postJSON(t, server.URL+"/api/v1/google-accounts", map[string]any{"email": email, "password": "pw", "login_url": "https://example.test/login"}, nil); code != http.StatusCreated {
+			t.Fatalf("create google status %d", code)
+		}
+	}
+	if code := postJSON(t, server.URL+"/api/v1/jobs", map[string]any{"type": "phase1_phase2", "count": 1}, nil); code != http.StatusBadRequest {
+		t.Fatalf("phase1_phase2 should only be created by Looping, got %d", code)
+	}
+	var loop map[string]any
+	if code := postJSON(t, server.URL+"/api/v1/loops", map[string]any{"job_count": 2}, &loop); code != http.StatusCreated {
+		t.Fatalf("create loop status %d", code)
+	}
+	if loop["interval_minutes"].(float64) != 30 || loop["job_count"].(float64) != 2 || loop["stopped_at"] != nil {
+		t.Fatalf("unexpected loop: %#v", loop)
+	}
+	loopID := loop["id"].(string)
+	resp, err := http.Get(server.URL + "/api/v1/loops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listed); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(listed.Items) != 1 || listed.Items[0]["id"] != loopID {
+		t.Fatalf("unexpected loop list: %#v", listed.Items)
+	}
+	if code := postJSON(t, server.URL+"/api/v1/loops/"+loopID+"/stop", map[string]any{}, nil); code != http.StatusNoContent {
+		t.Fatalf("stop loop status %d", code)
+	}
+	if code := postJSON(t, server.URL+"/api/v1/loops/"+loopID+"/stop", map[string]any{}, nil); code != http.StatusNoContent {
+		t.Fatalf("stopping an already stopped loop should be idempotent, got %d", code)
+	}
+	var summary map[string]any
+	respSummary, err := http.Get(server.URL + "/api/v1/google-accounts/summary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewDecoder(respSummary.Body).Decode(&summary); err != nil {
+		respSummary.Body.Close()
+		t.Fatal(err)
+	}
+	respSummary.Body.Close()
+	if respSummary.StatusCode != 200 || summary["available"].(float64) != 2 {
+		t.Fatalf("stopped loop did not release its accounts: %#v", summary)
+	}
+}
+
 func TestBatchJobAPIAndRobloxImportExport(t *testing.T) {
 	st := testStore(t)
 	handler := httpapi.New(st, nil, nil)

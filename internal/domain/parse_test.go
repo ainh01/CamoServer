@@ -65,10 +65,10 @@ func TestParseHarvestLinePreservesCookieColons(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if account.Username == nil || *account.Username != "name" || account.Cookie != "cookie:value" || account.State != "harvested" {
+	if account.Username == nil || *account.Username != "name" || account.Password == nil || *account.Password != "matkhau" || account.Cookie != "cookie:value" || account.State != "harvested" {
 		t.Fatalf("unexpected account: %#v", account)
 	}
-	for _, row := range []string{"invalid", "name:wrong:cookie", ":matkhau:cookie", "name:matkhau:"} {
+	for _, row := range []string{"invalid", ":matkhau:cookie", "name:matkhau:"} {
 		if _, err := ParseHarvestLine(row); err == nil {
 			t.Fatalf("invalid harvest row accepted: %q", row)
 		}

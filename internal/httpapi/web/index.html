@@ -30,6 +30,7 @@
 <nav class="tabs" id="tabs" aria-label="Sections">
     <button class="tab active" type="button" data-page="overview">Overview</button>
     <button class="tab" type="button" data-page="jobs">Jobs</button>
+    <button class="tab" type="button" data-page="loops">Looping</button>
     <button class="tab" type="button" data-page="runners">Runners</button>
     <button class="tab" type="button" data-page="google">Google accounts</button>
     <button class="tab" type="button" data-page="proxies">Proxies</button>
@@ -53,6 +54,7 @@
                 <li><button class="link" type="button" data-goto="import">Import proxies and Google accounts</button>.</li>
                 <li>Start <strong>Camoucat Runner</strong> on a Windows PC and enter this server's address. All browsers run headless.</li>
                 <li><button class="link" type="button" data-goto="jobs">Create jobs</button>: pick a step and a count; the server takes the next unused accounts by itself.</li>
+                <li><button class="link" type="button" data-goto="loops">Looping</button> repeats Phase 1 + Phase 2 (no harvest) on the same Google accounts every configured number of minutes.</li>
                 <li><em>Phase 1 + Phase 2 + harvest</em> saves consistent accounts; <em>Phase 1 + Phase 2 + Phase 3 + harvest</em> saves harvested accounts; <em>Phase 3 + harvest</em> upgrades consistent accounts.</li>
                 <li>Download accounts with the export links on the Roblox accounts page.</li>
             </ol>
@@ -154,14 +156,6 @@
                         <span>Year</span>
                         <input id="job-year" type="number" min="1900" max="2026" inputmode="numeric" placeholder="1900–2026">
                     </label>
-                    <label class="field">
-                        <span>Gender</span>
-                        <select id="job-gender">
-                            <option value="">Random</option>
-                            <option value="male">Male</option>
-                            <option value="female">Female</option>
-                        </select>
-                    </label>
                 </div>
             </details>
             <div class="form-actions">
@@ -194,6 +188,69 @@
                     </tr>
                     </thead>
                     <tbody id="jobs-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section class="page" id="page-loops" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Looping</h1>
+                <p class="subtitle">Repeat Phase 1 + Phase 2 (no harvest) on the same Google accounts. Each cycle adds normal jobs to the queue; stopping a loop only stops future cycles.</p>
+            </div>
+        </div>
+
+        <form class="card job-form" id="loop-form" autocomplete="off">
+            <h2>Create a loop</h2>
+            <div class="form-grid job-grid loop-grid">
+                <label class="field">
+                    <span>Step</span>
+                    <select id="loop-step">
+                        <option value="phase1_phase2">Phase 1 + Phase 2 (no harvest)</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>Jobs per cycle</span>
+                    <input id="loop-count" type="number" min="1" max="100000" step="1" value="1" inputmode="numeric">
+                </label>
+                <label class="field">
+                    <span>Every (minutes)</span>
+                    <input id="loop-interval" type="number" min="1" max="10080" step="1" value="30" inputmode="numeric">
+                </label>
+                <label class="field">
+                    <span>Runner</span>
+                    <select id="loop-runner">
+                        <option value="">Automatic (any runner)</option>
+                    </select>
+                </label>
+            </div>
+            <p class="hint" id="loop-hint"></p>
+            <div class="form-actions">
+                <button class="btn primary" id="loop-submit" type="submit">Start loop</button>
+                <span class="inline-msg" role="status" id="loop-msg"></span>
+            </div>
+        </form>
+
+        <div class="card">
+            <div class="card-head">
+                <h2>Loops</h2>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Step</th>
+                        <th>Jobs per cycle</th>
+                        <th>Every</th>
+                        <th>Runner</th>
+                        <th>Next cycle</th>
+                        <th>Last cycle</th>
+                        <th>Status</th>
+                        <th></th>
+                    </tr>
+                    </thead>
+                    <tbody id="loops-body"></tbody>
                 </table>
             </div>
         </div>

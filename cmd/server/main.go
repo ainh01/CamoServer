@@ -53,6 +53,24 @@ func main() {
 			}
 		}
 	}()
+	go func() {
+		run := func() {
+			if err := st.RunDueLoops(context.Background(), time.Now()); err != nil {
+				log.Printf("run loops: %v", err)
+			}
+		}
+		run()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				run()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 	<-ctx.Done()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

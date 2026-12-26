@@ -34,6 +34,10 @@ func (a *API) createJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_job_type", "unknown job type")
 		return
 	}
+	if in.Type == "phase1_phase2" {
+		writeError(w, 400, "invalid_job_type", "phase1_phase2 jobs are created through the Looping tab")
+		return
+	}
 	isBatchType := in.Type == "phase1_phase2_harvest" || in.Type == "phase1_phase2_phase3_harvest" || in.Type == "phase3_harvest"
 	if !isBatchType && (in.GoogleAccountID == nil && in.RobloxAccountID == nil) {
 		writeError(w, 400, "account_required", "google_account_id or roblox_account_id is required for this job type")

@@ -78,10 +78,17 @@ everyday workflow without using the API directly:
   consistent accounts). Enter a count and the server picks the next unused
   accounts and proxies automatically; **Phase 3 + harvest** shows how many
   consistent Roblox accounts are available right now. Phase 3 lets you set the
-  birthday and gender; a blank year defaults to 2008 and blank month and day are
-  random.
+  birthday; a blank year defaults to 2008 and blank month and day are random.
+  The Roblox API request always sends gender 3.
   **Clean done jobs** removes succeeded, failed and canceled job history and
   its logs; active jobs are kept.
+- **Looping** repeats **Phase 1 + Phase 2 (no harvest)** on a fixed set of
+  Google accounts. Choose how many jobs each cycle adds, the runner (Automatic
+  or a specific runner) and the interval in minutes (default 30). The loop takes
+  that many `available` Google accounts when created and keeps reusing them;
+  each cycle adds one normal job per account that has no active job. The same
+  cookies and account states are not harvested, and a **Stop** button ends
+  future cycles and releases the accounts. Jobs already added keep running.
 - **Runners** lists registered runners with live connection, slot, CPU and RAM
   status. **Clear disconnected** removes disconnected runners from the list;
   their job history is kept and a runner reappears when it reconnects.
@@ -190,14 +197,14 @@ Roblox accounts:
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/api/v1/roblox-accounts` | Create a persistent or harvested account |
-| `GET` | `/api/v1/roblox-accounts` | List accounts; optional `state=persistent` or `state=harvested` (cookies redacted) |
+| `GET` | `/api/v1/roblox-accounts` | List accounts; optional `state=persistent` or `state=harvested` (cookies and passwords redacted) |
 | `GET` | `/api/v1/roblox-accounts/summary` | Active total, consistent, harvested and available counts; available means consistent accounts without an active Phase 3 + harvest job |
 | `GET` | `/api/v1/roblox-accounts/{id}` | Get one account |
-| `PATCH` | `/api/v1/roblox-accounts/{id}` | Update username or cookie; changing `state` is rejected |
+| `PATCH` | `/api/v1/roblox-accounts/{id}` | Update username, password or cookie; changing `state` is rejected |
 | `DELETE` | `/api/v1/roblox-accounts/{id}` | Archive the account |
 | `POST` | `/api/v1/roblox-accounts/{id}/restore` | Restore an archived account |
-| `POST` | `/api/v1/roblox-accounts/clean-cookies` | Clear cookies and harvest text on archived accounts only; rows and usernames stay |
-| `POST` | `/api/v1/roblox-accounts/import` | Add-only bulk import of `username:matkhau:<cookie>` rows as harvested or consistent (`state`) |
+| `POST` | `/api/v1/roblox-accounts/clean-cookies` | Clear cookies, passwords and harvest text on archived accounts only; rows and usernames stay |
+| `POST` | `/api/v1/roblox-accounts/import` | Add-only bulk import of `username:password:<cookie>` rows as harvested or consistent (`state`) |
 | `GET` | `/api/v1/roblox-accounts/bulk` | Stream Roblox accounts with a username; optional `state=persistent` or `state=harvested`; `archive=true` streams active rows then archives exactly those rows, and `archived=true` streams archived rows instead |
 | `POST` | `/api/v1/roblox-accounts/bulk` | Add or update by username from `text/plain`; `state` selects the state of new rows |
 | `GET` | `/api/v1/roblox-accounts/export` | Download non-archived rows as `accounts.txt`; optional `state=harvested` (default) or `state=persistent` |
@@ -206,7 +213,7 @@ Archive is a soft delete: the row stays in PostgreSQL with `deleted_at` set,
 and default inventory lists exclude archived rows. Archiving does not revoke
 previously queued work. There is no hard-delete endpoint or edit history.
 **Clean Roblox cookies** keeps archived rows and usernames but empties their
-cookies and harvest text; active accounts are untouched.
+cookies, passwords and harvest text; active accounts are untouched.
 
 Add-only import formats (`POST .../import`):
 
@@ -215,7 +222,7 @@ Add-only import formats (`POST .../import`):
 - Proxies: one per line, at most 100,000 rows per request. Accepted forms are
   `host:port`, `host:port:user:pass`, `user:pass@host:port` and
   `http://...` / `socks5://...` URLs. `default_scheme` defaults to `http`.
-- Roblox: `username:matkhau:<cookie>`, at most 100,000 rows per request.
+- Roblox: `username:password:<cookie>`, at most 100,000 rows per request.
   `state` selects `harvested` (default) or `persistent` (shown as "consistent"
   in the UI).
 
@@ -230,7 +237,7 @@ Bulk editing formats (`POST .../bulk`, `GET .../bulk`):
   `mode=upsert`, a previously unseen address is added enabled and an existing
   active scheme/host/port/username updates its password while keeping its
   enabled state.
-- Roblox: `username:matkhau:<cookie>`, one row per line. A previously unseen
+- Roblox: `username:password:<cookie>`, one row per line. A previously unseen
   username uses the `state` query value, default `harvested`. An existing
   active username updates its cookie and keeps its state; a harvested row also
   rewrites its harvest text.
@@ -308,6 +315,9 @@ with `count` 1.
 
 Supported types:
 
+- `phase1_phase2`: Phase 1 + Phase 2 in one browser with no harvest. Only the
+  Looping scheduler creates this type. The result needs no cookie or username
+  and leaves the loop's Google account in the `looping` state.
 - `phase1_phase2_harvest`: Phase 1 + Phase 2 in one browser; saves a consistent
   (`persistent`) Roblox account.
 - `phase1_phase2_phase3_harvest`: Phase 1 + Phase 2 + Phase 3 + harvest in one
@@ -324,11 +334,50 @@ Supported types:
   runner that owns that session and reuse its proxy and `workspace_ref`.
 
 The legacy single-step types remain available for existing data and API
-clients; the web UI exposes only the three combined types above.
+clients; the Jobs tab exposes only the three combined types above, while
+`phase1_phase2` is created from the Looping tab.
 
 A Google or Roblox account cannot have two active jobs of the same ownership
 scope at once. Only one active job per account is allowed for the account's
 job types.
+
+### Looping
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/loops` | Start a loop |
+| `GET` | `/api/v1/loops` | List loops, newest first |
+| `POST` | `/api/v1/loops/{id}/stop` | Stop future cycles and release the loop's accounts |
+
+Create a loop with:
+
+```json
+{
+  "job_count": 10,
+  "interval_minutes": 30,
+  "requested_runner_id": "00000000-0000-0000-0000-000000000000"
+}
+```
+
+`interval_minutes` defaults to 30 and accepts 1 to 10,080. A new loop schedules
+its first cycle immediately, then adds another batch every
+`interval_minutes`. It takes exactly
+`job_count` currently available Google accounts (with no active job) and moves
+them to the `looping` state. Those accounts are reserved for that loop and do
+not appear as available to normal batches. Every cycle adds `phase1_phase2`
+jobs for the bound accounts that have no active job, using the same runner
+choice and rotating proxies as normal jobs. The cycle interval is measured from
+the scheduled time; cycles missed during an outage are skipped rather than
+replayed in a burst. Stopping a loop deletes its account bindings, returns them
+to `available`, and leaves jobs already created in the queue. A loop that has
+no eligible accounts or no proxy keeps its next cycle pending until the next
+scheduler pass.
+
+The scheduler checks for due loops every 15 seconds. A loop's `next_run_at` and
+`last_run_at` are shown in the UI. `phase1_phase2` is accepted by the runner
+protocol but cannot be created through `POST /api/v1/jobs`; only the loop
+scheduler creates it. Connected runners need a build that supports
+`phase1_phase2`; an older runner rejects the job as an unsupported type.
 
 ### Proxy rotation
 
@@ -343,10 +392,12 @@ and never rotates mid-session.
 ### Account state rules
 
 Google account states: `available`, `reserved`, `phase1_ready`, `used`,
-`disabled`. Phase 1 moves an account from `available` to `reserved` when the job
-is leased, and to `phase1_ready` when the runner reports success. Phase 2 marks
-it `used` after a successful OAuth result. Operators can only toggle accounts
-between `available` and `disabled`; job-managed states are rejected by PATCH.
+`disabled`, `looping`. Phase 1 moves an account from `available` to `reserved`
+when the job is leased, and to `phase1_ready` when the runner reports success.
+Phase 2 marks it `used` after a successful OAuth result. The Looping scheduler
+moves bound accounts to `looping` and returns them to `available` when the loop
+stops. Operators can only toggle accounts between `available` and `disabled`;
+job-managed and loop-managed states are rejected by PATCH.
 
 Roblox account states: `persistent` (shown as "consistent" in the UI) and
 `harvested`. `phase1_phase2_harvest` and Phase 2 create a persistent account.
@@ -370,7 +421,8 @@ a runner that is ahead of the least-loaded connected runner with free capacity
 does not lease another automatic job, so runners keep similar active loads.
 
 A runner leases work only after it has registered and is connected, while
-`active_slots < slot_limit`. A runner reports a high server-side ceiling and
+`active_slots < slot_limit`. A runner reports its configured maximum concurrent
+jobs (default 50, adjustable up to 1000) and
 paces itself by live CPU and RAM, so every connected runner is eligible for
 every job type; the old `headful` / `virtual_display` capability gating was
 removed. Runner browsers are headless by default; the runner's Headful checkbox
@@ -422,23 +474,28 @@ Runner-to-server messages:
 by job type:
 
 - `phase1`: `workspace_ref` (required).
+- `phase1_phase2`: no required fields; the server records the result without
+  storing a Roblox account or cookie.
 - `phase2`: `roblox_cookie` (required); optional `username`.
-- `phase2_phase3_harvest`: `roblox_cookie` and `username` (both required); the
-  server writes `username:matkhau:<cookie>` as `harvest_text` and records the
-  job as both the Phase 2 and Phase 3 reference.
+- `phase2_phase3_harvest`: `roblox_cookie`, `username` and `password` (all
+  required); the server writes `username:password:<cookie>` as `harvest_text`
+  and records the job as both the Phase 2 and Phase 3 reference.
 - `phase1_phase2_harvest`: `roblox_cookie` and `username` (both required); the
   server saves a `persistent` Roblox account for the Google account and marks
   the Google account `used`.
-- `phase1_phase2_phase3_harvest`: `roblox_cookie` and `username` (both
-  required); the server saves a `harvested` account with the job as both the
-  Phase 2 and Phase 3 reference and marks the Google account `used`.
-- `phase3_harvest`: `username` and `roblox_cookie` (both required); the server
-  writes `username:matkhau:<cookie>` as `harvest_text`.
+- `phase1_phase2_phase3_harvest`: `roblox_cookie`, `username` and `password`
+  (all required); the server saves a `harvested` account with the job as both
+  the Phase 2 and Phase 3 reference and marks the Google account `used`.
+- `phase3_harvest`: `username`, `password` and `roblox_cookie` (all required);
+  the server writes `username:password:<cookie>` as `harvest_text`.
 
-The runner does not look up the Roblox username for a harvest. It reports the
-fixed name `username` whenever a `.ROBLOSECURITY` cookie exists, so a missing
-name cannot fail a harvest. The server still requires a nonempty `username` on
-harvest results.
+The runner reports the username and password that Phase 3 generated. For a
+Phase 2 result without Phase 3, it looks up the signed-in username through the
+authenticated-user endpoint; that lookup is never cached. For
+`phase1_phase2_harvest`, which carries only the cookie, the runner reports the
+fixed placeholder username `username` and password `password` and skips that
+lookup. The server requires a nonempty `username` on harvest results and a
+nonempty `password` whenever the result becomes a harvested account.
 
 Server-to-runner messages: `runner.welcome`, `runner.idle`, `job.assign`,
 `runner.heartbeat_ack`, `job.ack_result`, `job.cancel` and `error`.

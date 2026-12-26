@@ -33,6 +33,7 @@ func New(s *store.Store, hub *runnerhub.Hub, ws *runnerhub.Service) http.Handler
 	a.inventoryRoutes(mux)
 	a.downloadRoutes(mux)
 	a.jobRoutes(mux)
+	a.loopRoutes(mux)
 	mux.Handle("GET /", webUI())
 	return mux
 }

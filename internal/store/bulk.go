@@ -108,10 +108,14 @@ func (s *Store) UpsertRobloxBatch(ctx context.Context, items []domain.RobloxAcco
 		return 0, nil
 	}
 	usernames := make([]string, len(items))
+	passwords := make([]string, len(items))
 	cookies := make([]string, len(items))
 	for i, item := range items {
 		if item.Username != nil {
 			usernames[i] = *item.Username
+		}
+		if item.Password != nil {
+			passwords[i] = *item.Password
 		}
 		cookies[i] = item.Cookie
 	}
@@ -124,29 +128,30 @@ func (s *Store) UpsertRobloxBatch(ctx context.Context, items []domain.RobloxAcco
 	tag, err := tx.Exec(ctx, `
 		UPDATE roblox_accounts AS r
 		SET username = e.username,
+			password = NULLIF(e.password, ''),
 			cookie = e.cookie,
 			harvest_text = CASE WHEN r.state = 'harvested'
-				THEN e.username || ':matkhau:' || e.cookie ELSE NULL END,
+				THEN e.username || ':' || e.password || ':' || e.cookie ELSE NULL END,
 			updated_at = now()
-		FROM unnest($1::text[], $2::text[]) AS e(username, cookie)
+		FROM unnest($1::text[], $2::text[], $3::text[]) AS e(username, password, cookie)
 		WHERE r.deleted_at IS NULL AND r.username IS NOT NULL
 			AND lower(r.username) = lower(e.username)`,
-		usernames, cookies)
+		usernames, passwords, cookies)
 	if err != nil {
 		return 0, err
 	}
 	applied += tag.RowsAffected()
 	tag, err = tx.Exec(ctx, `
-		INSERT INTO roblox_accounts (id, username, cookie, state, harvest_text)
-		SELECT gen_random_uuid(), e.username, e.cookie, $3,
-			CASE WHEN $3 = 'harvested' THEN e.username || ':matkhau:' || e.cookie ELSE NULL END
-		FROM unnest($1::text[], $2::text[]) AS e(username, cookie)
+		INSERT INTO roblox_accounts (id, username, password, cookie, state, harvest_text)
+		SELECT gen_random_uuid(), e.username, NULLIF(e.password, ''), e.cookie, $4,
+			CASE WHEN $4 = 'harvested' THEN e.username || ':' || e.password || ':' || e.cookie ELSE NULL END
+		FROM unnest($1::text[], $2::text[], $3::text[]) AS e(username, password, cookie)
 		WHERE NOT EXISTS (
 			SELECT 1 FROM roblox_accounts AS r
 			WHERE r.deleted_at IS NULL AND r.username IS NOT NULL
 				AND lower(r.username) = lower(e.username)
 		)`,
-		usernames, cookies, newState)
+		usernames, passwords, cookies, newState)
 	if err != nil {
 		return 0, err
 	}

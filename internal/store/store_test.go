@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"camoucat.local/server/internal/domain"
 	"github.com/google/uuid"
@@ -95,6 +96,39 @@ func runnerSlots(t *testing.T, st *Store, id uuid.UUID) int {
 		t.Fatal(err)
 	}
 	return slots
+}
+
+func TestOpenMarksStoredRunnersDisconnected(t *testing.T) {
+	ctx := context.Background()
+	st := database(t)
+	id := uuid.New()
+	if err := st.RunnerHello(ctx, id, "stale", "windows", "0.1.0", 1, []string{"headless"}); err != nil {
+		t.Fatal(err)
+	}
+	var schema string
+	if err := st.DB.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := parsed.Query()
+	query.Set("search_path", schema)
+	parsed.RawQuery = query.Encode()
+	st.Close()
+	reopened, err := OpenDSN(ctx, parsed.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reopened.Close)
+	var connected bool
+	if err := reopened.DB.QueryRow(ctx, `SELECT connected FROM runners WHERE id=$1`, id).Scan(&connected); err != nil {
+		t.Fatal(err)
+	}
+	if connected {
+		t.Fatal("a runner stored as connected before restart stayed connected")
+	}
 }
 
 func TestStaleInventoryEdit(t *testing.T) {
@@ -306,14 +340,14 @@ func TestJobLifecycleAndIdempotentResults(t *testing.T) {
 	if harvestInput.ID != roblox.ID || harvestInput.Cookie != "persistent-cookie" || harvestInput.State != "persistent" {
 		t.Fatalf("Phase 3 did not receive the persistent account: %#v", harvestInput)
 	}
-	if err := st.CompleteAttempt(ctx, runnerID, assignment3.AttemptID, map[string]any{"outcome": "succeeded", "username": "harvested-name", "roblox_cookie": "harvested-cookie"}); err != nil {
+	if err := st.CompleteAttempt(ctx, runnerID, assignment3.AttemptID, map[string]any{"outcome": "succeeded", "username": "harvested-name", "password": "harvested-password", "roblox_cookie": "harvested-cookie"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CompleteAttempt(ctx, runnerID, assignment3.AttemptID, map[string]any{"outcome": "succeeded", "username": "harvested-name", "roblox_cookie": "harvested-cookie"}); err != nil {
+	if err := st.CompleteAttempt(ctx, runnerID, assignment3.AttemptID, map[string]any{"outcome": "succeeded", "username": "harvested-name", "password": "harvested-password", "roblox_cookie": "harvested-cookie"}); err != nil {
 		t.Fatalf("duplicate Phase 3 result failed: %v", err)
 	}
 	harvested, err := st.GetRoblox(ctx, roblox.ID)
-	if err != nil || harvested.State != "harvested" || harvested.Phase3JobID == nil || *harvested.Phase3JobID != phase3.ID || harvested.HarvestText == nil || *harvested.HarvestText != "harvested-name:matkhau:harvested-cookie" {
+	if err != nil || harvested.State != "harvested" || harvested.Phase3JobID == nil || *harvested.Phase3JobID != phase3.ID || harvested.HarvestText == nil || *harvested.HarvestText != "harvested-name:harvested-password:harvested-cookie" {
 		t.Fatalf("harvest transition was not persisted: %#v %v", harvested, err)
 	}
 	harvested.State = "persistent"
@@ -346,7 +380,7 @@ func TestCombinedHarvestRecordsBothJobReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CompleteAttempt(ctx, runnerID, assignment.AttemptID, map[string]any{"outcome": "succeeded", "username": "combined-name", "roblox_cookie": "combined-cookie"}); err != nil {
+	if err := st.CompleteAttempt(ctx, runnerID, assignment.AttemptID, map[string]any{"outcome": "succeeded", "username": "combined-name", "password": "combined-password", "roblox_cookie": "combined-cookie"}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := st.ListRoblox(ctx, "harvested", false, 10, 0)
@@ -503,6 +537,113 @@ func TestBatchJobsPickAccountsAndProxies(t *testing.T) {
 	}
 }
 
+func TestLoopCyclesReuseAccountsAndStopReleasesThem(t *testing.T) {
+	ctx := context.Background()
+	st := database(t)
+	runnerID := uuid.New()
+	if err := st.RunnerHello(ctx, runnerID, "runner", "windows", "dev", 10, []string{"headless"}); err != nil {
+		t.Fatal(err)
+	}
+	proxy(t, st, "loop-proxy.test")
+	expected := map[uuid.UUID]bool{}
+	for _, email := range []string{"loop-one@example.test", "loop-two@example.test"} {
+		expected[googleAccount(t, st, email).ID] = true
+	}
+
+	loop, err := st.CreateLoop(ctx, domain.Loop{JobCount: 2, IntervalMinutes: 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loop.NextRunAt.Sub(loop.CreatedAt) > time.Second {
+		t.Fatalf("a new loop should schedule its first cycle immediately: created %s next %s", loop.CreatedAt, loop.NextRunAt)
+	}
+	for id := range expected {
+		account, err := st.GetGoogle(ctx, id)
+		if err != nil || account.State != "looping" {
+			t.Fatalf("loop account was not bound: %#v %v", account, err)
+		}
+	}
+	normal, err := st.CreateJobs(ctx, domain.Job{Type: "phase1_phase2_harvest"}, 2)
+	if err != nil || len(normal) != 0 {
+		t.Fatalf("a normal batch took looping accounts: %#v %v", normal, err)
+	}
+
+	if err := st.RunDueLoops(ctx, loop.NextRunAt); err != nil {
+		t.Fatal(err)
+	}
+	cycleJobs := func() []domain.Job {
+		t.Helper()
+		jobs, err := st.ListJobs(ctx, 100, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []domain.Job
+		for _, job := range jobs {
+			if job.Type == "phase1_phase2" {
+				out = append(out, job)
+			}
+		}
+		return out
+	}
+	if jobs := cycleJobs(); len(jobs) != 2 {
+		t.Fatalf("expected two loop jobs after the first cycle, got %d", len(jobs))
+	}
+	for i := 0; i < 2; i++ {
+		assign, err := st.Lease(ctx, runnerID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if assign.Job.Type != "phase1_phase2" {
+			t.Fatalf("unexpected loop job type: %#v", assign.Job)
+		}
+		if err := st.StartAttempt(ctx, runnerID, assign.AttemptID); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CompleteAttempt(ctx, runnerID, assign.AttemptID, map[string]any{"outcome": "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+		account, err := st.GetGoogle(ctx, *assign.Job.GoogleAccountID)
+		if err != nil || account.State != "looping" {
+			t.Fatalf("loop completion changed the account state: %#v %v", account, err)
+		}
+	}
+
+	if _, err := st.DB.Exec(ctx, `UPDATE loops SET next_run_at=now() WHERE id=$1`, loop.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RunDueLoops(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	jobs := cycleJobs()
+	if len(jobs) != 4 {
+		t.Fatalf("expected the loop to add two jobs in the second cycle, got %d total", len(jobs))
+	}
+	for _, job := range jobs {
+		if job.GoogleAccountID == nil || !expected[*job.GoogleAccountID] {
+			t.Fatalf("loop used an account outside its fixed set: %#v", job)
+		}
+	}
+
+	if err := st.StopLoop(ctx, loop.ID); err != nil {
+		t.Fatal(err)
+	}
+	for id := range expected {
+		account, err := st.GetGoogle(ctx, id)
+		if err != nil || account.State != "available" {
+			t.Fatalf("stopped loop did not release its account: %#v %v", account, err)
+		}
+	}
+	if _, err := st.DB.Exec(ctx, `UPDATE loops SET next_run_at=now() - interval '1 minute' WHERE id=$1`, loop.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RunDueLoops(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := cycleJobs(); len(jobs) != 4 {
+		t.Fatalf("a stopped loop added another cycle: %d jobs", len(jobs))
+	}
+}
+
 func TestCombinedJobsPersistConsistentAndHarvested(t *testing.T) {
 	ctx := context.Background()
 	st := database(t)
@@ -572,11 +713,11 @@ func TestCombinedJobsPersistConsistentAndHarvested(t *testing.T) {
 	if assign.Job.RobloxAccountID == nil || *assign.Job.RobloxAccountID != consistentRoblox.ID {
 		t.Fatalf("phase3 batch leased the wrong account first: %#v", assign.Job)
 	}
-	if err := st.CompleteAttempt(ctx, runnerID, assign.AttemptID, map[string]any{"outcome": "succeeded", "username": "consistent-name", "roblox_cookie": "harvested-cookie"}); err != nil {
+	if err := st.CompleteAttempt(ctx, runnerID, assign.AttemptID, map[string]any{"outcome": "succeeded", "username": "consistent-name", "password": "consistent-password", "roblox_cookie": "harvested-cookie"}); err != nil {
 		t.Fatal(err)
 	}
 	upgraded, err := st.GetRoblox(ctx, consistentRoblox.ID)
-	if err != nil || upgraded.State != "harvested" || upgraded.HarvestText == nil || *upgraded.HarvestText != "consistent-name:matkhau:harvested-cookie" {
+	if err != nil || upgraded.State != "harvested" || upgraded.HarvestText == nil || *upgraded.HarvestText != "consistent-name:consistent-password:harvested-cookie" {
 		t.Fatalf("phase3 batch did not upgrade the account: %#v %v", upgraded, err)
 	}
 	stillConsistent, err := st.GetRoblox(ctx, otherRoblox.ID)
@@ -599,7 +740,7 @@ func TestCombinedJobsPersistConsistentAndHarvested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CompleteAttempt(ctx, runnerID, assign.AttemptID, map[string]any{"outcome": "succeeded", "username": "full-name", "roblox_cookie": "full-cookie"}); err != nil {
+	if err := st.CompleteAttempt(ctx, runnerID, assign.AttemptID, map[string]any{"outcome": "succeeded", "username": "full-name", "password": "full-password", "roblox_cookie": "full-cookie"}); err != nil {
 		t.Fatal(err)
 	}
 	harvested, err := st.ListRoblox(ctx, "harvested", false, 10, 0)

@@ -51,6 +51,7 @@ type googleInput struct {
 }
 type robloxInput struct {
 	Username *string `json:"username"`
+	Password *string `json:"password"`
 	Cookie   *string `json:"cookie"`
 	State    *string `json:"state"`
 }
@@ -98,6 +99,7 @@ func (a *API) inventoryRoutes(mux *http.ServeMux) {
 
 func publicGoogle(g domain.GoogleAccount) domain.GoogleAccount { g.Password = ""; return g }
 func publicRoblox(a domain.RobloxAccount) domain.RobloxAccount {
+	a.Password = nil
 	a.Cookie = ""
 	a.HarvestText = nil
 	return a
@@ -420,9 +422,9 @@ func applyGoogle(g *domain.GoogleAccount, in googleInput) {
 }
 func validateGoogle(g domain.GoogleAccount) error {
 	switch g.State {
-	case "available", "reserved", "phase1_ready", "used", "disabled":
+	case "available", "reserved", "phase1_ready", "used", "disabled", "looping":
 	default:
-		return fmt.Errorf("state must be available, reserved, phase1_ready, used or disabled")
+		return fmt.Errorf("state must be available, reserved, phase1_ready, used, disabled or looping")
 	}
 	_, err := domain.ParseGoogleLine(g.Email + "|" + g.Password + "|" + g.LoginURL)
 	return err
@@ -557,6 +559,9 @@ func applyRoblox(a *domain.RobloxAccount, in robloxInput) {
 	if in.Username != nil {
 		a.Username = in.Username
 	}
+	if in.Password != nil {
+		a.Password = in.Password
+	}
 	if in.Cookie != nil {
 		a.Cookie = *in.Cookie
 	}
@@ -575,7 +580,11 @@ func validateRoblox(a *domain.RobloxAccount) error {
 		if a.Username == nil || *a.Username == "" {
 			return fmt.Errorf("username is required for harvested account")
 		}
-		line := *a.Username + ":matkhau:" + a.Cookie
+		password := ""
+		if a.Password != nil {
+			password = *a.Password
+		}
+		line := *a.Username + ":" + password + ":" + a.Cookie
 		a.HarvestText = &line
 	} else {
 		a.HarvestText = nil
@@ -654,7 +663,11 @@ func (a *API) exportRoblox(w http.ResponseWriter, r *http.Request) {
 		if item.HarvestText != nil {
 			line = *item.HarvestText
 		} else if item.Username != nil && *item.Username != "" {
-			line = *item.Username + ":matkhau:" + item.Cookie
+			password := ""
+			if item.Password != nil {
+				password = *item.Password
+			}
+			line = *item.Username + ":" + password + ":" + item.Cookie
 		}
 		if line != "" && !seen[line] {
 			seen[line] = true

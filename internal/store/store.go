@@ -54,6 +54,11 @@ func OpenDSN(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
+	// No WebSocket survives a process restart, so a stored connected flag is stale.
+	if _, err := s.DB.Exec(ctx, `UPDATE runners SET connected=false WHERE connected`); err != nil {
+		pool.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

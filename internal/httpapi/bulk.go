@@ -83,7 +83,15 @@ func (a *API) bulkRobloxText(w http.ResponseWriter, r *http.Request) {
 		if item.Username == nil {
 			return nil
 		}
-		_, err := fmt.Fprintf(out, "%s:matkhau:%s\n", *item.Username, item.Cookie)
+		if item.HarvestText != nil {
+			_, err := fmt.Fprintln(out, *item.HarvestText)
+			return err
+		}
+		password := ""
+		if item.Password != nil {
+			password = *item.Password
+		}
+		_, err := fmt.Fprintf(out, "%s:%s:%s\n", *item.Username, password, item.Cookie)
 		return err
 	}
 	var err error

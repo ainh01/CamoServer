@@ -63,6 +63,8 @@ func (s *Store) CreateJobs(ctx context.Context, job domain.Job, count int) ([]do
 		return nil, fmt.Errorf("count must be between 1 and %d", MaxBatchJobs)
 	}
 	switch job.Type {
+	case "phase1_phase2":
+		return nil, fmt.Errorf("phase1_phase2 jobs are created by Looping")
 	case "phase1_phase2_harvest", "phase1_phase2_phase3_harvest", "phase3_harvest":
 		return s.createBatchJobs(ctx, job, count)
 	case "phase1", "phase2", "phase2_phase3_harvest":
@@ -218,7 +220,7 @@ func (s *Store) CreateJob(ctx context.Context, job domain.Job) (domain.Job, erro
 	}
 
 	var active bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE state IN ('queued','assigned','running') AND ((google_account_id=$1 AND type IN ('phase1','phase2','phase2_phase3_harvest')) OR (roblox_account_id=$2 AND type='phase3_harvest')))`, activeAccount, activeAccount).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM jobs WHERE state IN ('queued','assigned','running') AND ((google_account_id=$1 AND type IN ('phase1','phase2','phase2_phase3_harvest','phase1_phase2','phase1_phase2_harvest','phase1_phase2_phase3_harvest')) OR (roblox_account_id=$2 AND type='phase3_harvest')))`, activeAccount, activeAccount).Scan(&active); err != nil {
 		return job, err
 	}
 	if active {
@@ -451,7 +453,7 @@ func (s *Store) populatePayload(ctx context.Context, tx pgx.Tx, job *domain.Job,
 	}
 	payload["proxy"] = proxy
 	switch job.Type {
-	case "phase1", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest":
+	case "phase1", "phase1_phase2", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest":
 		g, err := scanGoogle(tx.QueryRow(ctx, `SELECT `+googleColumns+` FROM google_accounts WHERE id=$1`, job.GoogleAccountID))
 		if err != nil {
 			return err
@@ -666,7 +668,7 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
 		return fmt.Errorf("invalid outcome")
 	}
-	var username, cookie string
+	var username, password, cookie string
 	if outcome == "succeeded" {
 		switch typ {
 		case "phase1":
@@ -688,12 +690,16 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 			if tag.RowsAffected() != 1 {
 				return fmt.Errorf("google account is not reserved for this session")
 			}
+		case "phase1_phase2":
+			// Looping jobs repeat the same accounts and do not harvest a Roblox
+			// cookie or change their account state.
 		case "phase2", "phase2_phase3_harvest", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest":
 			cookie, _ = result["roblox_cookie"].(string)
 			if cookie == "" {
 				return fmt.Errorf("roblox_cookie is required")
 			}
 			username, _ = result["username"].(string)
+			password, _ = result["password"].(string)
 			if typ != "phase2" && username == "" {
 				return fmt.Errorf("username is required after harvest")
 			}
@@ -701,7 +707,10 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 			if typ == "phase2_phase3_harvest" || typ == "phase1_phase2_phase3_harvest" {
 				accountState = "harvested"
 			}
-			err = tx.QueryRow(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state,google_account_id,phase2_job_id,phase3_job_id,harvest_text) VALUES($6,NULLIF($1,''),$2,$3,$4,$5,CASE WHEN $3='harvested' THEN $5::uuid END,CASE WHEN $3='harvested' THEN $1||':matkhau:'||$2 ELSE NULL END) ON CONFLICT(google_account_id) WHERE google_account_id IS NOT NULL DO UPDATE SET username=CASE WHEN excluded.state='harvested' THEN excluded.username ELSE roblox_accounts.username END,cookie=excluded.cookie,state=CASE WHEN roblox_accounts.state='harvested' THEN 'harvested' ELSE excluded.state END,phase2_job_id=excluded.phase2_job_id,phase3_job_id=CASE WHEN roblox_accounts.state='harvested' THEN roblox_accounts.phase3_job_id ELSE excluded.phase3_job_id END,harvest_text=CASE WHEN roblox_accounts.state='harvested' THEN roblox_accounts.harvest_text ELSE excluded.harvest_text END,updated_at=now() RETURNING id`, username, cookie, accountState, google, jobID, uuid.New()).Scan(&roblox)
+			if accountState == "harvested" && password == "" {
+				return fmt.Errorf("password is required after harvest")
+			}
+			err = tx.QueryRow(ctx, `INSERT INTO roblox_accounts(id,username,password,cookie,state,google_account_id,phase2_job_id,phase3_job_id,harvest_text) VALUES($6,NULLIF($1,''),NULLIF($7,''),$2,$3,$4,$5,CASE WHEN $3='harvested' THEN $5::uuid END,CASE WHEN $3='harvested' THEN $1||':'||$7||':'||$2 ELSE NULL END) ON CONFLICT(google_account_id) WHERE google_account_id IS NOT NULL DO UPDATE SET username=CASE WHEN excluded.state='harvested' THEN excluded.username ELSE roblox_accounts.username END,password=CASE WHEN excluded.state='harvested' THEN excluded.password ELSE roblox_accounts.password END,cookie=excluded.cookie,state=CASE WHEN roblox_accounts.state='harvested' THEN 'harvested' ELSE excluded.state END,phase2_job_id=excluded.phase2_job_id,phase3_job_id=CASE WHEN roblox_accounts.state='harvested' THEN roblox_accounts.phase3_job_id ELSE excluded.phase3_job_id END,harvest_text=CASE WHEN roblox_accounts.state='harvested' THEN roblox_accounts.harvest_text ELSE excluded.harvest_text END,updated_at=now() RETURNING id`, username, cookie, accountState, google, jobID, uuid.New(), password).Scan(&roblox)
 			if err != nil {
 				return err
 			}
@@ -711,10 +720,11 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 		case "phase3_harvest":
 			cookie, _ = result["roblox_cookie"].(string)
 			username, _ = result["username"].(string)
-			if cookie == "" || username == "" {
-				return fmt.Errorf("username and roblox_cookie are required")
+			password, _ = result["password"].(string)
+			if cookie == "" || username == "" || password == "" {
+				return fmt.Errorf("username, password and roblox_cookie are required")
 			}
-			tag, execErr := tx.Exec(ctx, `UPDATE roblox_accounts SET username=$2,cookie=$3,state='harvested',phase3_job_id=$4,harvest_text=$2||':matkhau:'||$3,updated_at=now() WHERE id=$1 AND state='persistent'`, roblox, username, cookie, jobID)
+			tag, execErr := tx.Exec(ctx, `UPDATE roblox_accounts SET username=$2,cookie=$3,password=$4,state='harvested',phase3_job_id=$5,harvest_text=$2||':'||$4||':'||$3,updated_at=now() WHERE id=$1 AND state='persistent'`, roblox, username, cookie, password, jobID)
 			if execErr != nil {
 				return execErr
 			}
