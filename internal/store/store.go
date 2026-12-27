@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -55,7 +56,7 @@ func OpenDSN(ctx context.Context, dsn string) (*Store, error) {
 		return nil, err
 	}
 	// No WebSocket survives a process restart, so a stored connected flag is stale.
-	if _, err := s.DB.Exec(ctx, `UPDATE runners SET connected=false WHERE connected`); err != nil {
+	if err := s.ResetConnections(ctx); err != nil {
 		pool.Close()
 		return nil, err
 	}
@@ -71,13 +72,6 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	for _, entry := range entries {
-		var applied bool
-		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name=$1)`, entry.Name()).Scan(&applied); err != nil {
-			return err
-		}
-		if applied {
-			continue
-		}
 		body, err := migrations.ReadFile("migrations/" + entry.Name())
 		if err != nil {
 			return err
@@ -86,7 +80,22 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, string(body)); err == nil {
+		// The lock serializes servers starting at once. Checking and applying
+		// under the same lock makes a concurrent starter see the migration
+		// committed by the server that acquired the lock first.
+		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, entry.Name()); err == nil {
+			var applied bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name=$1)`, entry.Name()).Scan(&applied); err == nil && applied {
+				if err = tx.Commit(ctx); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err == nil {
+			_, err = tx.Exec(ctx, string(body))
+		}
+		if err == nil {
 			_, err = tx.Exec(ctx, `INSERT INTO schema_migrations(name) VALUES ($1)`, entry.Name())
 		}
 		if err != nil {
@@ -101,3 +110,23 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 func (s *Store) Close() { s.DB.Close() }
+
+func (s *Store) ResetConnections(ctx context.Context) error {
+	_, err := s.DB.Exec(ctx, `UPDATE runners SET connected=false WHERE connected`)
+	return err
+}
+
+// RunnerRegistration checks the fields of a runner.hello and returns the name
+// to store. Every runner registry of this server applies the same rules.
+func RunnerRegistration(id uuid.UUID, name, os string, slots int) (string, error) {
+	if name == "" {
+		name = "runner-" + id.String()[:8]
+	}
+	if os != "linux" && os != "windows" {
+		return "", fmt.Errorf("os must be linux or windows")
+	}
+	if slots < 1 || slots > 1000 {
+		return "", fmt.Errorf("slot_limit must be between 1 and 1000")
+	}
+	return name, nil
+}

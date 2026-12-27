@@ -717,8 +717,8 @@ func TestBulkEditingAndClearDisconnectedRunners(t *testing.T) {
 		t.Fatalf("clean archived cookies: %d %#v", code, cleanedCookies)
 	}
 	archivedBody = getText("/api/v1/roblox-accounts/bulk?archived=true")
-	if !strings.Contains(archivedBody, "fresh-one:matkhau:") || strings.Contains(archivedBody, "harvest-cookie") || strings.Contains(archivedBody, "persist-one") {
-		t.Fatalf("archived cookies were not cleaned: %q", archivedBody)
+	if strings.TrimSpace(archivedBody) != "fresh-one::" {
+		t.Fatalf("archived cookie and password were not cleaned: %q", archivedBody)
 	}
 	if active := getText("/api/v1/roblox-accounts/bulk?state=persistent"); !strings.Contains(active, "persist-one:matkhau:new-cookie") {
 		t.Fatalf("active account cookie was cleaned: %q", active)

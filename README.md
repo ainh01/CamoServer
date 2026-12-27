@@ -116,6 +116,16 @@ everyday workflow without using the API directly:
   **Clean Roblox cookies** clears archived cookies and keeps the rows and
   usernames; active accounts are untouched. Use **Import** to add Roblox
   accounts.
+- **Runner Phase 3** is a separate app in the same server: its own tables in
+  the `phase3` schema, its own `/api/v3` API and WebSocket, and its own tab. It
+  queues accounts for the client Phase 3 run on machines behind a VPN. Create
+  jobs from `username:password:cookie` lines (username and password may be
+  empty), copy the main app's consistent (`persistent`) accounts without
+  touching them, filter jobs, cancel, retry a failed job, delete a finished
+  job and export the succeeded accounts in the `accounts.txt` format. Its runners
+  register themselves with their number of worker sessions. The server knows
+  nothing about IP addresses; each machine rotates its own VPN. See
+  [`docs/phase3.md`](docs/phase3.md).
 - **Import** remains an add-only JSON path for smaller imports; Roblox import
   can mark rows as harvested or consistent.
 - **Download** links to the Runner and Bypass cookie apps and their guides. Each
@@ -145,7 +155,8 @@ required.
 
 ## API
 
-All endpoints are under `/api/v1` except the WebSocket route and health checks.
+All endpoints are under `/api/v1` except the WebSocket route, health checks and
+Runner Phase 3 (`/api/v3`, documented in [`docs/phase3.md`](docs/phase3.md)).
 List endpoints accept `limit` (1-1000, default 100) and `offset`. Inventory list
 endpoints accept `include_archived=true`. JSON requests must contain exactly one
 JSON document. Unexpected errors handled by the HTTP store error mapper return a

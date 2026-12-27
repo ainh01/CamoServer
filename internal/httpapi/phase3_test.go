@@ -1,0 +1,629 @@
+package httpapi_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"camoucat.local/server/internal/httpapi"
+	"camoucat.local/server/internal/phase3"
+	"camoucat.local/server/internal/runnerhub"
+	"camoucat.local/server/internal/store"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type p3Env struct {
+	store    *phase3.Store
+	mainURL  string
+	phaseURL string
+}
+
+// newPhase3 serves the main app and Runner Phase 3 against one database of
+// its own. The phase3 schema is not part of a test's search_path, so a
+// per-test schema would not isolate these tests from each other.
+func newPhase3(t *testing.T) p3Env {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Fatal("TEST_DATABASE_URL must name a disposable PostgreSQL database")
+	}
+	ctx := context.Background()
+	admin, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "p3_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
+		admin.Close()
+	})
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed.Path = "/" + name
+	st, err := store.OpenDSN(ctx, parsed.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	p3, err := phase3.NewStore(st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainHub, phase3Hub := runnerhub.New(), runnerhub.New()
+	main := httptest.NewServer(httpapi.New(st, mainHub, runnerhub.NewService(st, mainHub)))
+	t.Cleanup(main.Close)
+	phase := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v3/") {
+			httpapi.Phase3Routes(p3, phase3Hub).ServeHTTP(w, r)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(phase.Close)
+	return p3Env{store: p3, mainURL: main.URL, phaseURL: phase.URL}
+}
+
+func p3Request(t *testing.T, method, target string, body any) (int, string) {
+	t.Helper()
+	var data []byte
+	var err error
+	if body != nil {
+		data, err = json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, err := http.NewRequest(method, target, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, string(out)
+}
+
+func p3JSON(value any) []byte {
+	data, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+func p3Create(t *testing.T, env p3Env, text string, maxAttempts int) (int, string) {
+	t.Helper()
+	return p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{"text": text, "max_attempts": maxAttempts})
+}
+
+func p3Job(t *testing.T, env p3Env, id string) map[string]any {
+	t.Helper()
+	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+id, nil)
+	if code != http.StatusOK {
+		t.Fatalf("get job status %d: %s", code, body)
+	}
+	var job map[string]any
+	if err := json.Unmarshal([]byte(body), &job); err != nil {
+		t.Fatal(err)
+	}
+	return job
+}
+
+func p3Queued(t *testing.T, env p3Env) []map[string]any {
+	t.Helper()
+	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs?state=queued&limit=1000", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list queued: %d %s", code, body)
+	}
+	var listed struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil {
+		t.Fatal(err)
+	}
+	return listed.Items
+}
+
+func p3Dial(t *testing.T, base, path string, name string, slots int) (*websocket.Conn, uuid.UUID) {
+	t.Helper()
+	runnerID := uuid.New()
+	wsURL := "ws" + strings.TrimPrefix(base, "http") + path + "?runner_id=" + runnerID.String()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": name, "os": "windows", "app_version": "dev", "slot_limit": slots, "capabilities": []string{}})})
+	if welcome := readEnvelope(t, conn); welcome.Type != "runner.welcome" {
+		t.Fatalf("expected runner.welcome, got %#v", welcome)
+	}
+	return conn, runnerID
+}
+
+func p3Ready(t *testing.T, conn *websocket.Conn) runnerhub.Envelope {
+	t.Helper()
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.ready", MessageID: uuid.NewString()})
+	return readEnvelope(t, conn)
+}
+
+func p3Result(t *testing.T, conn *websocket.Conn, msg runnerhub.Envelope, result map[string]any) runnerhub.Envelope {
+	t.Helper()
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.result", MessageID: uuid.NewString(), JobID: msg.JobID, AttemptID: msg.AttemptID, Payload: p3JSON(result)})
+	return readEnvelope(t, conn)
+}
+
+func p3Work(t *testing.T, msg runnerhub.Envelope) (map[string]any, map[string]any) {
+	t.Helper()
+	if msg.Type != "job.assign" {
+		t.Fatalf("expected job.assign, got %#v", msg)
+	}
+	var payload struct {
+		Job  map[string]any `json:"job"`
+		Work map[string]any `json:"work"`
+	}
+	if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	account, _ := payload.Work["roblox_account"].(map[string]any)
+	if account == nil {
+		t.Fatalf("assignment has no roblox account: %#v", payload.Work)
+	}
+	return payload.Job, account
+}
+
+func TestPhase3ImportCopyAndExport(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	// Main-app inventory: one consistent account, one harvested, one archived.
+	for _, row := range []struct {
+		username string
+		cookie   string
+		state    string
+		deleted  bool
+	}{
+		{"", "main_cookie_consistent", "persistent", false},
+		{"doneuser", "main_cookie_harvested", "harvested", false},
+		{"", "main_cookie_archived", "persistent", true},
+	} {
+		_, err := env.store.DB.Exec(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state,deleted_at) VALUES($1,NULLIF($2,''),$3,$4,CASE WHEN $5 THEN now() END)`, uuid.New(), row.username, row.cookie, row.state, row.deleted)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil)
+	if code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
+		t.Fatalf("copy-consistent: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":0`) {
+		t.Fatalf("second copy-consistent should copy nothing: %d %s", code, body)
+	}
+	var state string
+	var phase3JobID *uuid.UUID
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,phase3_job_id FROM roblox_accounts WHERE cookie='main_cookie_consistent'`).Scan(&state, &phase3JobID); err != nil {
+		t.Fatal(err)
+	}
+	if state != "persistent" || phase3JobID != nil {
+		t.Fatalf("main inventory changed: state=%s phase3_job_id=%v", state, phase3JobID)
+	}
+
+	code, body = p3Create(t, env, "user1:pass1:cookie_active\nuser2:pass2:cookie_two\ndup:pass:cookie_active\ngarbage\na:b\nuser3:pass3:cookie_three\r\n", 2)
+	if code != http.StatusCreated {
+		t.Fatalf("create jobs: %d %s", code, body)
+	}
+	var created struct {
+		Inserted   int `json:"inserted"`
+		Duplicates int `json:"duplicates"`
+		Invalid    int `json:"invalid"`
+		Errors     []struct {
+			Line int `json:"line"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(body), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Inserted != 3 || created.Duplicates != 1 || created.Invalid != 2 || len(created.Errors) != 2 || created.Errors[0].Line != 4 || created.Errors[1].Line != 5 {
+		t.Fatalf("unexpected import result: %#v", created)
+	}
+	if code, _ = p3Create(t, env, "", 0); code != http.StatusBadRequest {
+		t.Fatalf("invalid max_attempts should 400: %d", code)
+	}
+	if code, _ = p3Request(t, "POST", env.phaseURL+"/api/v3/unknown", nil); code != http.StatusNotFound {
+		t.Fatalf("unknown v3 route should 404: %d", code)
+	}
+
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs?q=user1", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"roblox_username":"user1"`) || strings.Contains(body, "cookie_active") || strings.Contains(body, "pass1") {
+		t.Fatalf("list jobs: %d %s", code, body)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs?state=failed", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"items":[]`) {
+		t.Fatalf("state filter: %d %s", code, body)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/summary", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"queued":4`) {
+		t.Fatalf("summary: %d %s", code, body)
+	}
+
+	// The copied account has no username or password yet; the runner fills them in.
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "phase3-machine", 2)
+	msg := p3Ready(t, conn)
+	job, account := p3Work(t, msg)
+	if account["cookie"] != "main_cookie_consistent" || account["username"] != "" || account["password"] != "" {
+		t.Fatalf("unexpected work payload: %#v", account)
+	}
+	if job["roblox_account_id"] == nil || job["attempt_number"].(float64) != 1 || job["state"] != "assigned" {
+		t.Fatalf("unexpected assigned job: %#v", job)
+	}
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.ack", MessageID: "ack", JobID: msg.JobID, AttemptID: msg.AttemptID})
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.event", MessageID: "event", JobID: msg.JobID, AttemptID: msg.AttemptID, Payload: p3JSON(map[string]any{"level": "info", "phase": "phase3", "message": "account registered"})})
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.heartbeat", MessageID: "hb", AttemptID: msg.AttemptID, Payload: p3JSON(map[string]any{"cpu_percent": 12.5, "memory_percent": 40})})
+	if ack := readEnvelope(t, conn); ack.Type != "runner.heartbeat_ack" || ack.AttemptID != msg.AttemptID {
+		t.Fatalf("expected heartbeat ack, got %#v", ack)
+	}
+	// A copied account cannot succeed without the credentials the client was
+	// supposed to create. The attempt stays active so a corrected result can
+	// still be reported.
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded"}); reply.Type != "error" {
+		t.Fatalf("incomplete success should be rejected, got %#v", reply)
+	}
+	if incomplete := p3Job(t, env, msg.JobID.String()); incomplete["state"] != "running" {
+		t.Fatalf("incomplete success finalized the job: %#v", incomplete)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "new_user", "password": "new_pass", "roblox_cookie": "rotated_cookie"}); ack.Type != "job.ack_result" {
+		t.Fatalf("expected job.ack_result, got %#v", ack)
+	}
+	finished := p3Job(t, env, msg.JobID.String())
+	if finished["state"] != "succeeded" || finished["roblox_username"] != "new_user" {
+		t.Fatalf("job not succeeded with username: %#v", finished)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/events", nil)
+	if code != http.StatusOK || !strings.Contains(body, "account registered") || !strings.Contains(body, `"phase":"phase3"`) {
+		t.Fatalf("events: %d %s", code, body)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil)
+	if code != http.StatusOK || body != "new_user:new_pass:rotated_cookie\n" {
+		t.Fatalf("export: %d %q", code, body)
+	}
+	// A duplicate result is acknowledged and changes nothing.
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "x"}); ack.Type != "job.ack_result" {
+		t.Fatalf("duplicate result: %#v", ack)
+	}
+	if p3Job(t, env, msg.JobID.String())["state"] != "succeeded" {
+		t.Fatal("duplicate result changed a finished job")
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/runners", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"active_slots":0`) || !strings.Contains(body, `"name":"phase3-machine"`) || !strings.Contains(body, `"connected":true`) || !strings.Contains(body, `"slot_limit":2`) {
+		t.Fatalf("runners: %d %s", code, body)
+	}
+	// A finished job no longer blocks its cookie; an active one does.
+	if code, body = p3Create(t, env, "user1:pass1:cookie_active", 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":0`) || !strings.Contains(body, `"duplicates":1`) {
+		t.Fatalf("reimport while active: %d %s", code, body)
+	}
+	if code, body = p3Create(t, env, "user1:pass1:main_cookie_consistent", 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
+		t.Fatalf("reimport after finish: %d %s", code, body)
+	}
+	if code, _ = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/retry", nil); code != http.StatusConflict {
+		t.Fatalf("retrying a succeeded job should conflict: %d", code)
+	}
+}
+
+func TestPhase3RetryCancelDelete(t *testing.T) {
+	env := newPhase3(t)
+	if code, body := p3Create(t, env, "u:p:cookie_one", 2); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	queued := p3Queued(t, env)
+	if len(queued) != 1 {
+		t.Fatalf("expected one queued job: %#v", queued)
+	}
+	jobID := queued[0]["id"].(string)
+
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine", 1)
+	msg := p3Ready(t, conn)
+	if msg.Type != "job.assign" || msg.JobID.String() != jobID {
+		t.Fatalf("expected assignment, got %#v", msg)
+	}
+	// A failed attempt goes back to the queue while attempts remain.
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "automation_failed", "error_message": "first failure"}); ack.Type != "job.ack_result" {
+		t.Fatalf("expected ack, got %#v", ack)
+	}
+	job := p3Job(t, env, jobID)
+	if job["state"] != "queued" || job["attempt_number"].(float64) != 1 || job["error_code"] != "automation_failed" {
+		t.Fatalf("failed attempt with attempts left should requeue: %#v", job)
+	}
+	msg = p3Ready(t, conn)
+	if msg.Type != "job.assign" || msg.AttemptID == uuid.Nil {
+		t.Fatalf("second assignment: %#v", msg)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "assigned" || job["attempt_number"].(float64) != 2 {
+		t.Fatalf("second attempt: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "automation_failed", "error_message": "second failure"}); ack.Type != "job.ack_result" {
+		t.Fatalf("expected ack, got %#v", ack)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "failed" || job["error_message"] != "second failure" {
+		t.Fatalf("attempts exhausted should fail: %#v", job)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/retry", nil); code != http.StatusNoContent {
+		t.Fatalf("retry: %d %s", code, body)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "queued" {
+		t.Fatalf("retried job: %#v", job)
+	}
+	if code, _ := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/retry", nil); code != http.StatusConflict {
+		t.Fatalf("retrying a queued job should conflict: %d", code)
+	}
+
+	// Cancel an assigned job: the runner is told and a late result is ignored.
+	msg = p3Ready(t, conn)
+	if msg.Type != "job.assign" {
+		t.Fatalf("third assignment: %#v", msg)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/cancel", nil); code != http.StatusNoContent {
+		t.Fatalf("cancel: %d %s", code, body)
+	}
+	if cancelMsg := readEnvelope(t, conn); cancelMsg.Type != "job.cancel" || cancelMsg.JobID.String() != jobID {
+		t.Fatalf("expected job.cancel, got %#v", cancelMsg)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
+		t.Fatalf("canceled job: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "u", "password": "p"}); ack.Type != "job.ack_result" {
+		t.Fatalf("late result after cancel: %#v", ack)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
+		t.Fatalf("late result changed a canceled job: %#v", job)
+	}
+
+	if code, body := p3Create(t, env, "u:p:cookie_two\nu:p:cookie_three", 3); code != http.StatusCreated {
+		t.Fatalf("create second batch: %d %s", code, body)
+	}
+	queued = p3Queued(t, env)
+	if len(queued) != 2 {
+		t.Fatalf("expected two queued jobs beside the assigned one: %#v", queued)
+	}
+	second := queued[0]["id"].(string)
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+second+"/cancel", nil); code != http.StatusNoContent {
+		t.Fatalf("cancel queued: %d %s", code, body)
+	}
+	if job = p3Job(t, env, second); job["state"] != "canceled" {
+		t.Fatalf("queued cancel state: %#v", job)
+	}
+	if code, body := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+second, nil); code != http.StatusNoContent {
+		t.Fatalf("delete canceled: %d %s", code, body)
+	}
+	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+second, nil); code != http.StatusNotFound {
+		t.Fatalf("deleted job should 404: %d", code)
+	}
+	if code, _ := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+uuid.NewString(), nil); code != http.StatusNotFound {
+		t.Fatalf("delete unknown should 404: %d", code)
+	}
+	if code, _ := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+uuid.NewString()+"/cancel", nil); code != http.StatusNotFound {
+		t.Fatalf("cancel unknown should 404: %d", code)
+	}
+	if code, _ := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+uuid.NewString()+"/retry", nil); code != http.StatusNotFound {
+		t.Fatalf("retry unknown should 404: %d", code)
+	}
+	msg = p3Ready(t, conn)
+	if msg.Type != "job.assign" {
+		t.Fatalf("assignment of remaining job: %#v", msg)
+	}
+	if code, _ := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String(), nil); code != http.StatusConflict {
+		t.Fatalf("deleting a running job should conflict: %d", code)
+	}
+}
+
+func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if code, body := p3Create(t, env, "u:p:cookie_a\nu:p:cookie_b\nu:p:cookie_c", 2); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	// A main-app runner never receives a Phase 3 job, and vice versa.
+	mainConn, _ := p3Dial(t, env.mainURL, "/ws/runner", "main-runner", 1)
+	if msg := p3Ready(t, mainConn); msg.Type != "runner.idle" {
+		t.Fatalf("main runner received a Phase 3 job: %#v", msg)
+	}
+	runners, err := env.store.ListRunners(ctx)
+	if err != nil || len(runners) != 0 {
+		t.Fatalf("main runner registered in phase3: %v %#v", err, runners)
+	}
+	// Shared evenly, as in the main app: with B idle, A is told to wait.
+	connA, runnerA := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 2)
+	first := p3Ready(t, connA)
+	p3Work(t, first)
+	connB, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
+	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
+		t.Fatalf("runner ahead of an idle one took more work: %#v", msg)
+	}
+	second := p3Ready(t, connB)
+	p3Work(t, second)
+	third := p3Ready(t, connA)
+	p3Work(t, third)
+
+	// An expired attempt returns to the queue while attempts remain, and its
+	// late result is acknowledged without effect.
+	expire := func(jobID uuid.UUID) {
+		t.Helper()
+		if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=$1`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.store.ReapExpired(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire(first.JobID)
+	job := p3Job(t, env, first.JobID.String())
+	if job["state"] != "queued" || job["error_code"] != "lease_expired" || job["attempt_number"].(float64) != 1 {
+		t.Fatalf("expired attempt should requeue: %#v", job)
+	}
+	if ack := p3Result(t, connA, first, map[string]any{"outcome": "failed"}); ack.Type != "job.ack_result" {
+		t.Fatalf("expected ack for stale attempt, got %#v", ack)
+	}
+	if job = p3Job(t, env, first.JobID.String()); job["state"] != "queued" {
+		t.Fatalf("stale result changed requeued job: %#v", job)
+	}
+	// B finished its job and has less work than A, so B gets the requeued job.
+	if ack := p3Result(t, connB, second, map[string]any{"outcome": "succeeded"}); ack.Type != "job.ack_result" {
+		t.Fatalf("expected ack, got %#v", ack)
+	}
+	if job = p3Job(t, env, second.JobID.String()); job["state"] != "succeeded" {
+		t.Fatalf("succeeded without a cookie change: %#v", job)
+	}
+	msg := p3Ready(t, connB)
+	if msg.Type != "job.assign" || msg.JobID != first.JobID {
+		t.Fatalf("requeued job should go to the runner with less work: %#v", msg)
+	}
+	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 2 {
+		t.Fatalf("second attempt: %#v", job)
+	}
+	// Attempts exhausted by expiry: the job fails for good.
+	expire(first.JobID)
+	job = p3Job(t, env, first.JobID.String())
+	if job["state"] != "failed" || !strings.Contains(job["error_message"].(string), "retry limit") {
+		t.Fatalf("exhausted lease should fail: %#v", job)
+	}
+	// A's third job is still running: its slots are still held.
+	var active int
+	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerA).Scan(&active); err != nil || active != 1 {
+		t.Fatalf("machine-a active_slots=%d err=%v, want 1", active, err)
+	}
+
+	// Server restart marks stored Phase 3 runners disconnected.
+	if _, err := phase3.NewStore(env.store.DB); err != nil {
+		t.Fatal(err)
+	}
+	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/runners", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"connected":false`) || strings.Contains(body, `"connected":true`) {
+		t.Fatalf("restart should disconnect stored runners: %d %s", code, body)
+	}
+}
+
+func TestPhase3RequestedRunnerAndImportLimit(t *testing.T) {
+	env := newPhase3(t)
+	unknown := uuid.NewString()
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "u:p:cookie_unknown_runner", "max_attempts": 1, "runner_id": unknown,
+	})
+	if code != http.StatusNotFound {
+		t.Fatalf("unknown requested runner should 404, got %d: %s", code, body)
+	}
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": strings.Repeat("garbage\n", 100001), "max_attempts": 1,
+	})
+	if code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized import should 413, got %d: %.200s", code, body)
+	}
+
+	connA, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 1)
+	connB, runnerB := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 1)
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "u:p:cookie_for_b", "max_attempts": 1, "runner_id": runnerB.String(),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create targeted job: %d %s", code, body)
+	}
+	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
+		t.Fatalf("runner A took B's targeted job: %#v", msg)
+	}
+	msg := p3Ready(t, connB)
+	if msg.Type != "job.assign" {
+		t.Fatalf("runner B did not receive its targeted job: %#v", msg)
+	}
+	_, account := p3Work(t, msg)
+	if account["cookie"] != "cookie_for_b" {
+		t.Fatalf("wrong targeted account: %#v", account)
+	}
+}
+
+func TestPhase3HotPathIndexes(t *testing.T) {
+	env := newPhase3(t)
+	for _, name := range []string{"phase3_jobs_queue_idx", "phase3_jobs_lease_idx", "phase3_jobs_created_idx", "phase3_job_events_job_idx"} {
+		var present bool
+		if err := env.store.DB.QueryRow(context.Background(), `SELECT to_regclass($1) IS NOT NULL`, "phase3."+name).Scan(&present); err != nil {
+			t.Fatal(err)
+		}
+		if !present {
+			t.Errorf("missing hot-path index phase3.%s", name)
+			continue
+		}
+		if name == "phase3_jobs_queue_idx" {
+			var definition string
+			if err := env.store.DB.QueryRow(context.Background(), `SELECT pg_get_indexdef('phase3.phase3_jobs_queue_idx'::regclass)`).Scan(&definition); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(definition, "requested_runner_id") {
+				t.Errorf("queue index does not cover requested_runner_id: %s", definition)
+			}
+		}
+	}
+}
+
+func TestPhase3DisconnectHoldsSlotUntilLeaseExpires(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if code, body := p3Create(t, env, "u:p:cookie_d", 3); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	conn, runnerID := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine", 1)
+	msg := p3Ready(t, conn)
+	p3Work(t, msg)
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.event", MessageID: "ev", JobID: msg.JobID, AttemptID: msg.AttemptID, Payload: p3JSON(map[string]any{"message": "started"})})
+	conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	var connected bool
+	var active int
+	for {
+		if err := env.store.DB.QueryRow(ctx, `SELECT connected,active_slots FROM phase3.runners WHERE id=$1`, runnerID).Scan(&connected, &active); err != nil {
+			t.Fatal(err)
+		}
+		if !connected {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runner stayed connected after closing its socket")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if active != 1 {
+		t.Fatalf("the leased job keeps its slot until the lease expires, active_slots=%d", active)
+	}
+	// The attempt is still leased until it expires, then it is requeued.
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=$1`, msg.JobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.ReapExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "queued" {
+		t.Fatalf("expired attempt of a disconnected runner should requeue: %#v", job)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerID).Scan(&active); err != nil || active != 0 {
+		t.Fatalf("requeue must free the slot: %d %v", active, err)
+	}
+}

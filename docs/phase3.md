@@ -1,0 +1,214 @@
+# Runner Phase 3
+
+Status: server side implemented; the machine's Rust runner handler is not
+written yet. This is the whole contract for the server side and for the
+machine that connects to it.
+
+## 1. What it is
+
+The same Phase 3 as the browser one in the main app, run in the Roblox client
+on a machine that connects through a VPN instead of a proxy. It is a separate
+app inside the server binary: its own schema, its own API and WebSocket
+endpoint, its own tab. It never writes to the tables of the main app, and the
+main app does not know it exists.
+
+The server knows nothing about IP addresses. The machine rotates its VPN by
+itself after a number of successes configured on that machine; the server
+neither counts nor gates anything per IP.
+
+## 2. The flow
+
+1. An account with a cookie enters Phase 3 as a job (section 5).
+2. A machine (one Phase 3 runner per PC) asks for work. The server hands it
+   one job per free worker session, first in, first out.
+3. The machine puts the account into its local cookie pool. A worker session
+   completes it in the Roblox client.
+4. The machine reports the result: `succeeded` with the username, password
+   and cookie, or `failed` with a reason. A failed job goes back to the queue
+   for its next attempt, as in the main app.
+5. After the number of successes set on the machine (25 by default; Roblox
+   allows 29 per IP), the machine changes its VPN IP itself and continues.
+
+## 3. Tab "Runner Phase 3"
+
+One more button in the tab bar, one page, one script file. The page has:
+
+- **Create a job:** up to 100,000 `username:password:cookie` lines per request
+  (username and password may be empty), the number of retries (default 3) and an
+  optional runner. An import box accepts a file or pasted lines and creates
+  one job per line.
+- **Copy consistent accounts from main:** reads `roblox_accounts` rows with
+  state `persistent` (the main app's "consistent" accounts: Phase 1 and
+  Phase 2 finished, a cookie, no Phase 3 yet) and creates a job for each one
+  not copied yet. It never writes to the main tables; the main app keeps
+  showing these rows as `persistent`.
+- **All jobs:** username, state, runner, attempt, error, created, finished.
+  Filters by state and text. Actions: **Cancel** for a queued or active job,
+  **Retry** for a failed job, **Delete** for a job that is not running. A
+  running job can be cancelled. Cancellation finalizes that job immediately;
+  its late result is acknowledged and ignored.
+- **Job detail:** the events of one job, as in the main Jobs tab.
+- **Runners:** one row per machine: name, connected, active jobs of slots,
+  CPU and RAM, last seen. **New runner** is not needed: a machine registers
+  itself with its name and its number of worker sessions, as the main runners
+  do.
+- **Export succeeded:** writes the `username:password:cookie` lines of the
+  succeeded jobs to `phase3-succeeded.txt`, the format of `accounts.txt`.
+
+## 4. Data
+
+All tables live in a PostgreSQL schema named `phase3`. Nothing in the `public`
+schema references them and they reference nothing in `public`.
+
+```sql
+CREATE SCHEMA phase3;
+
+CREATE TABLE phase3.runners (
+    id uuid PRIMARY KEY,
+    name text NOT NULL,
+    os text NOT NULL DEFAULT '',
+    connected boolean NOT NULL DEFAULT false,
+    slot_limit integer NOT NULL DEFAULT 1 CHECK (slot_limit BETWEEN 1 AND 1000),
+    active_slots integer NOT NULL DEFAULT 0 CHECK (active_slots >= 0),
+    app_version text NOT NULL DEFAULT '',
+    capabilities jsonb NOT NULL DEFAULT '[]',
+    cpu_percent double precision NOT NULL DEFAULT 0,
+    memory_percent double precision NOT NULL DEFAULT 0,
+    last_seen_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE phase3.jobs (
+    id uuid PRIMARY KEY,
+    type text NOT NULL DEFAULT 'phase3' CHECK (type IN ('phase3')),
+    state text NOT NULL DEFAULT 'queued'
+        CHECK (state IN ('queued','assigned','running','succeeded','failed','canceled')),
+    requested_runner_id uuid REFERENCES phase3.runners(id),
+    runner_id uuid REFERENCES phase3.runners(id),
+    roblox_account_id uuid,                     -- plain copy of roblox_accounts.id, no FK
+    payload jsonb NOT NULL DEFAULT '{}',        -- username, password, cookie
+    cookie_hash text NOT NULL,                 -- sha256 hex of the cookie the job was created with
+    result jsonb,
+    attempt_number integer NOT NULL DEFAULT 0 CHECK (attempt_number >= 0),
+    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 100),
+    active_attempt_id uuid,
+    lease_expires_at timestamptz,
+    cancel_requested boolean NOT NULL DEFAULT false,
+    error_code text NOT NULL DEFAULT '',
+    error_message text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    started_at timestamptz,
+    finished_at timestamptz
+);
+CREATE UNIQUE INDEX phase3_jobs_cookie_idx ON phase3.jobs (cookie_hash)
+    WHERE state IN ('queued','assigned','running');
+CREATE UNIQUE INDEX phase3_jobs_account_idx ON phase3.jobs (roblox_account_id)
+    WHERE roblox_account_id IS NOT NULL;
+CREATE INDEX phase3_jobs_queue_idx ON phase3.jobs (requested_runner_id, created_at, id)
+    WHERE state = 'queued';
+CREATE INDEX phase3_jobs_created_idx ON phase3.jobs (created_at DESC, id DESC);
+CREATE INDEX phase3_jobs_lease_idx ON phase3.jobs (lease_expires_at, created_at, id)
+    WHERE state IN ('assigned','running') AND lease_expires_at IS NOT NULL;
+
+CREATE TABLE phase3.job_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    job_id uuid NOT NULL REFERENCES phase3.jobs(id) ON DELETE CASCADE,
+    attempt_id uuid NOT NULL,
+    level text NOT NULL DEFAULT 'info',
+    phase text NOT NULL DEFAULT '',
+    message text NOT NULL,
+    data jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX phase3_job_events_job_idx ON phase3.job_events(job_id, id);
+```
+
+Rules:
+
+- A job is one account. The same cookie cannot have two active jobs at once;
+  a finished job does not block importing the same cookie again. `cookie_hash`
+  is computed once from the cookie the job was created with and is never
+  rewritten when the result carries a rotated cookie, so a rotated cookie
+  cannot collide with another job.
+- A failed attempt is retried until `attempt_number` reaches `max_attempts`;
+  then the job is `failed` for good, and **Retry** gives it one more attempt.
+- A lease expires two minutes after its last renewal. The server then counts
+  the attempt as failed and requeues the job if attempts remain.
+- On server start every Phase 3 runner is set to `connected = false`.
+- A job copied from the main app is copied once; its `roblox_account_id` is a
+  plain uuid value, not a foreign key.
+
+## 5. Protocol
+
+WebSocket at `GET /api/v3/ws?runner_id=<id>`. The envelopes, the message
+types and the payloads are those of the main runner protocol; the only
+differences are the address and the tables behind them.
+
+| Machine sends | Server answers |
+|---|---|
+| `runner.hello` | `runner.welcome` |
+| `runner.ready` | `job.assign` with the job and its cookie in the payload, or `runner.idle` |
+| `runner.heartbeat`, with or without an attempt id | `runner.heartbeat_ack` |
+| `job.ack` | none |
+| `job.event`, `job.progress` | none; stored as job events |
+| `job.result` with `{outcome, username?, password?, roblox_cookie?}` | `job.ack_result` |
+
+`CompleteAttempt` merges `username`, `password` and `roblox_cookie` (stored
+as `cookie`) into the job payload on success. The merged account must have a
+non-empty username, password and cookie; otherwise the attempt stays active
+and the runner can send a corrected result. A result for a finished job or a
+stale attempt is acknowledged and ignored. A canceled job's result is
+acknowledged and the job stays `canceled`.
+
+The main app's WebSocket service is written against an interface of the store
+operations it needs; the Phase 3 store implements the same interface over the
+`phase3` tables. The connection loop exists once.
+
+On the machine, the runner is the existing Rust runner with one more job
+handler. It writes the cookie into the shared pool once, renews the lease
+while the entry is not passed, and reports the result when the pool cursor
+passes the entry (the worker pressed **Next** after the registration). The
+cursor also passes an entry skipped as a duplicate, so a job's cookie is
+added to the pool exactly once. An entry the cursor has not passed within an
+hour is reported failed. The VPN change is the machine's own business and is
+not visible to the server. That runner handler is not implemented yet.
+
+## 6. HTTP
+
+All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
+404.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v3/summary` | Counts per state |
+| `GET /api/v3/runners` | List runners |
+| `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
+| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?}`; at most 100,000 rows, one job per line; returns inserted, duplicates and rejected lines |
+| `POST /api/v3/jobs/copy-consistent` | Copy consistent accounts from main; returns the number inserted |
+| `GET /api/v3/jobs/{id}` | One job |
+| `GET /api/v3/jobs/{id}/events` | Its events |
+| `POST /api/v3/jobs/{id}/cancel` | Cancel |
+| `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt |
+| `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
+| `GET /api/v3/jobs/export` | The succeeded jobs as `username:password:cookie` lines |
+
+## 7. Layout in the repository
+
+- `internal/store/migrations/009_phase3.sql`: the schema in section 4.
+- `internal/phase3/store.go`: the store operations over the `phase3` tables,
+  implementing `runnerhub.Store`.
+- `internal/httpapi/phase3.go`: the HTTP routes and the Phase 3 WebSocket
+  endpoint bound to the Phase 3 store.
+- `internal/httpapi/phase3_test.go`: database-backed API and protocol tests.
+- `internal/httpapi/web/phase3.js`, `phase3.css`: the tab. The main
+  `index.html` gains one tab button, one section and one script tag.
+- `cmd/server/main.go`: mounts the Phase 3 routes and endpoint; the lease
+  sweep runs every thirty seconds beside the existing ones.
+
+## 8. Not in this design
+
+- The engine's browser Phase 3 (`phase3_harvest` and the combined job types)
+  stays in the main app for accounts that run through a proxy. Nothing there
+  changes.
+- Authentication: the server is reached through the nginx HTTPS proxy in
+  production, as the main app is.

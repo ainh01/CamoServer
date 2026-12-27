@@ -6,6 +6,7 @@
     <title>Camoucat Control</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230c0e0c'/%3E%3Cpath d='M4 13V4l5 4h6l5-4v9a8 8 0 0 1-16 0ZM9 13v1m6-1v1' stroke='%23e3b341' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/app.css">
+    <link rel="stylesheet" href="/phase3.css">
 </head>
 <body>
 <header class="topbar">
@@ -37,6 +38,7 @@
     <button class="tab" type="button" data-page="roblox">Roblox accounts</button>
     <button class="tab" type="button" data-page="import">Import</button>
     <button class="tab" type="button" data-page="download">Download</button>
+    <button class="tab" type="button" data-page="phase3">Runner Phase 3</button>
 </nav>
 
 <main>
@@ -526,9 +528,109 @@
         </div>
         <div class="card downloads" id="download-links"></div>
     </section>
+    <section class="page" id="page-phase3" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Runner Phase 3</h1>
+                <p class="subtitle">Accounts completed in the Roblox client on machines behind a VPN. This app has its own tables, API and runners; it never changes the data of the main app.</p>
+            </div>
+            <div class="page-actions">
+                <button class="btn secondary" type="button" id="p3-export">Export succeeded</button>
+            </div>
+        </div>
+        <div class="stats p3-stats" id="p3-stats"></div>
+
+        <form class="card" id="p3-form" autocomplete="off">
+            <h2>Create jobs</h2>
+            <div class="form-grid">
+                <label class="field narrow">
+                    <span>Retries per account</span>
+                    <input id="p3-max-attempts" type="number" min="1" max="100" step="1" value="3" inputmode="numeric">
+                </label>
+                <label class="field narrow">
+                    <span>Runner</span>
+                    <select id="p3-runner">
+                        <option value="">Automatic (any runner)</option>
+                    </select>
+                </label>
+                <label class="field narrow">
+                    <span>Import file</span>
+                    <input id="p3-file" type="file" accept=".txt,text/plain">
+                </label>
+            </div>
+            <label class="field wide">
+                <span>Accounts (username:password:cookie, one per line)</span>
+                <textarea id="p3-text" rows="5" spellcheck="false" placeholder="username:password:cookie"></textarea>
+            </label>
+            <div class="form-actions">
+                <button class="btn primary" type="submit" id="p3-submit">Create jobs</button>
+                <button class="btn secondary" type="button" id="p3-copy">Copy consistent accounts</button>
+                <span class="inline-msg" role="status" id="p3-msg"></span>
+            </div>
+            <pre class="import-errors" id="p3-errors" hidden></pre>
+        </form>
+
+        <div class="card" id="p3-detail" hidden></div>
+
+        <div class="card">
+            <div class="card-head">
+                <h2>All jobs</h2>
+                <div class="page-actions">
+                    <select id="p3-state" aria-label="Filter by state">
+                        <option value="">All states</option>
+                        <option value="queued">Queued</option>
+                        <option value="assigned">Assigned</option>
+                        <option value="running">Running</option>
+                        <option value="succeeded">Succeeded</option>
+                        <option value="failed">Failed</option>
+                        <option value="canceled">Canceled</option>
+                    </select>
+                    <input class="search" id="p3-search" type="search" placeholder="Search username or job ID" aria-label="Search jobs">
+                </div>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Username</th>
+                        <th>State</th>
+                        <th>Runner</th>
+                        <th>Attempt</th>
+                        <th>Error</th>
+                        <th>Created</th>
+                        <th>Finished</th>
+                        <th></th>
+                    </tr>
+                    </thead>
+                    <tbody id="p3-jobs-body"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-head">
+                <h2>Runners</h2>
+            </div>
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Status</th>
+                        <th>Active jobs</th>
+                        <th>CPU / RAM</th>
+                        <th>Last seen</th>
+                    </tr>
+                    </thead>
+                    <tbody id="p3-runners-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </section>
 </main>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <script src="/app.js"></script>
+<script src="/phase3.js"></script>
 </body>
 </html>

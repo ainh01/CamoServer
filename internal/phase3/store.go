@@ -1,0 +1,603 @@
+// Package phase3 is Runner Phase 3: accounts completed in the Roblox client
+// on machines behind a VPN. The tables live in the phase3 schema and nothing
+// in public references them. The store implements runnerhub.Store, so the
+// runner protocol is the one of the main app.
+package phase3
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"camoucat.local/server/internal/domain"
+	"camoucat.local/server/internal/store"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const MaxImportAccounts = 100000
+
+var (
+	ErrNoJob    = store.ErrNoJob
+	ErrNotFound = store.ErrNotFound
+	ErrConflict = store.ErrConflict
+)
+
+type Store struct {
+	DB *pgxpool.Pool
+}
+
+// NewStore wraps the server's pool. The migrations of the store package
+// create the phase3 schema. No WebSocket survives a process restart, so
+// every stored connected flag is stale.
+func NewStore(db *pgxpool.Pool) (*Store, error) {
+	if _, err := db.Exec(context.Background(), `UPDATE phase3.runners SET connected=false WHERE connected`); err != nil {
+		return nil, err
+	}
+	return &Store{DB: db}, nil
+}
+
+const jobColumns = `id,type,state,requested_runner_id,runner_id,roblox_account_id,payload,result,attempt_number,max_attempts,active_attempt_id,cancel_requested,error_code,error_message,created_at,started_at,finished_at`
+
+// Job is a Phase 3 job. The main app job type has no per-job attempt limit.
+type Job struct {
+	domain.Job
+	MaxAttempts int `json:"max_attempts"`
+}
+
+func scanJob(row pgx.Row) (Job, error) {
+	var j Job
+	var payload, result []byte
+	if err := row.Scan(&j.ID, &j.Type, &j.State, &j.RequestedRunnerID, &j.RunnerID, &j.RobloxAccountID, &payload, &result, &j.AttemptNumber, &j.MaxAttempts, &j.ActiveAttemptID, &j.CancelRequested, &j.ErrorCode, &j.ErrorMessage, &j.CreatedAt, &j.StartedAt, &j.FinishedAt); err != nil {
+		return j, isNotFound(err)
+	}
+	if err := json.Unmarshal(payload, &j.Payload); err != nil {
+		return j, err
+	}
+	if len(result) > 0 {
+		if err := json.Unmarshal(result, &j.Result); err != nil {
+			return j, err
+		}
+	}
+	j.RobloxUsername, _ = j.Payload["username"].(string)
+	return j, nil
+}
+
+func isNotFound(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.ErrNotFound
+	}
+	return err
+}
+
+func cookieHash(cookie string) string {
+	sum := sha256.Sum256([]byte(cookie))
+	return hex.EncodeToString(sum[:])
+}
+
+// ---------------------------------------------------------------- runner protocol
+
+func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error {
+	name, err := store.RunnerRegistration(id, name, os, slots)
+	if err != nil {
+		return err
+	}
+	if capabilities == nil {
+		capabilities = []string{}
+	}
+	_, err = s.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected) VALUES($1,$2,$3,$4,$5,$6,true) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,last_seen_at=now()`, id, name, os, version, slots, capabilities)
+	return err
+}
+
+func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
+	_, _ = s.DB.Exec(ctx, `UPDATE phase3.runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
+}
+
+func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return store.Assignment{}, err
+	}
+	defer tx.Rollback(ctx)
+	var slots, slotLimit int
+	var connected bool
+	err = tx.QueryRow(ctx, `SELECT active_slots,slot_limit,connected FROM phase3.runners WHERE id=$1 FOR UPDATE`, runnerID).Scan(&slots, &slotLimit, &connected)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Assignment{}, ErrNoJob
+	}
+	if err != nil {
+		return store.Assignment{}, err
+	}
+	if !connected || slots >= slotLimit {
+		return store.Assignment{}, ErrNoJob
+	}
+	var jobID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id=$1 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID).Scan(&jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Shared evenly, as in the main app: a runner ahead of the least-loaded
+		// connected runner with free capacity waits instead of taking more.
+		var leastBusy *int
+		if err := tx.QueryRow(ctx, `SELECT min(active_slots) FROM phase3.runners WHERE connected AND active_slots<slot_limit AND id<>$1`, runnerID).Scan(&leastBusy); err != nil {
+			return store.Assignment{}, err
+		}
+		if leastBusy != nil && slots > *leastBusy {
+			return store.Assignment{}, ErrNoJob
+		}
+		err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id IS NULL ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&jobID)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return store.Assignment{}, ErrNoJob
+	}
+	if err != nil {
+		return store.Assignment{}, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=active_slots+1 WHERE id=$1 AND connected AND active_slots<slot_limit`, runnerID)
+	if err != nil {
+		return store.Assignment{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.Assignment{}, ErrNoJob
+	}
+	attempt := uuid.New()
+	job, err := scanJob(tx.QueryRow(ctx, `UPDATE phase3.jobs SET state='assigned',runner_id=$2,attempt_number=attempt_number+1,active_attempt_id=$3,lease_expires_at=now()+interval '2 minutes',started_at=COALESCE(started_at,now()),cancel_requested=false,error_code='',error_message='' WHERE id=$1 RETURNING `+jobColumns, jobID, runnerID, attempt))
+	if err != nil {
+		return store.Assignment{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return store.Assignment{}, err
+	}
+	cookie, _ := job.Payload["cookie"].(string)
+	username, _ := job.Payload["username"].(string)
+	password, _ := job.Payload["password"].(string)
+	return store.Assignment{Job: job.Job, AttemptID: attempt, Payload: map[string]any{
+		"roblox_account": map[string]any{"username": username, "password": password, "cookie": cookie},
+	}}, nil
+}
+
+func (s *Store) Heartbeat(ctx context.Context, runnerID, attemptID uuid.UUID, cpuPercent, memoryPercent float64) error {
+	if cpuPercent < 0 || cpuPercent > 100 || memoryPercent < 0 || memoryPercent > 100 {
+		return fmt.Errorf("cpu_percent and memory_percent must be between 0 and 100")
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET connected=true,last_seen_at=now(),cpu_percent=$2,memory_percent=$3 WHERE id=$1`, runnerID, cpuPercent, memoryPercent)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if attemptID != uuid.Nil {
+		tag, err = tx.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()+interval '2 minutes' WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("no active attempt")
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) StartAttempt(ctx context.Context, runnerID, attemptID uuid.UUID) error {
+	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='running' WHERE active_attempt_id=$1 AND runner_id=$2 AND state='assigned'`, attemptID, runnerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("attempt is not assigned")
+	}
+	return nil
+}
+
+func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, level, phase, message string, data map[string]any) error {
+	if level == "" {
+		level = "info"
+	}
+	if data == nil {
+		data = map[string]any{}
+	}
+	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) SELECT id,active_attempt_id,$3,$4,$5,$6 FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID, level, phase, message, data)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("attempt is not active")
+	}
+	return nil
+}
+
+// CompleteAttempt finalizes the active attempt of a job. A success may carry
+// the username, the password or a new cookie the account gained in the
+// client; what it does not carry keeps the imported value. The merged
+// account must have all three fields before a success is accepted.
+// cookie_hash keeps hashing the cookie the job was created with, so a changed
+// cookie can never collide with another job's.
+func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UUID, result map[string]any) error {
+	outcome, _ := result["outcome"].(string)
+	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
+		return fmt.Errorf("invalid outcome")
+	}
+	updates := map[string]any{}
+	if outcome == "succeeded" {
+		for _, field := range []string{"username", "password", "roblox_cookie"} {
+			if value, _ := result[field].(string); value != "" {
+				key := field
+				if key == "roblox_cookie" {
+					key = "cookie"
+				}
+				updates[key] = value
+			}
+		}
+	}
+	encoded, err := json.Marshal(updates)
+	if err != nil {
+		return err
+	}
+	errorCode, _ := result["error_code"].(string)
+	errorMessage, _ := result["error_message"].(string)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var jobID uuid.UUID
+	var state string
+	var attempts, maxAttempts int
+	var payload []byte
+	err = tx.QueryRow(ctx, `SELECT id,state,attempt_number,max_attempts,payload FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 FOR UPDATE`, attemptID, runnerID).Scan(&jobID, &state, &attempts, &maxAttempts, &payload)
+	if err != nil {
+		return isNotFound(err)
+	}
+	if state != "assigned" && state != "running" {
+		return nil
+	}
+	if outcome == "succeeded" {
+		var account map[string]any
+		if err := json.Unmarshal(payload, &account); err != nil {
+			return err
+		}
+		for key, value := range updates {
+			account[key] = value
+		}
+		if text(account, "username") == "" || text(account, "password") == "" || text(account, "cookie") == "" {
+			return fmt.Errorf("a successful result must leave username, password and cookie non-empty")
+		}
+	}
+	// A failed attempt returns to the queue while attempts remain; a canceled
+	// one is final, as is a failed attempt with no attempts left.
+	next := outcome
+	var finished any = time.Now()
+	if outcome == "failed" && attempts < maxAttempts {
+		next = "queued"
+		finished = nil
+	}
+	if next == "queued" {
+		_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,payload=payload||$4::jsonb WHERE id=$1`, jobID, errorCode, errorMessage, encoded)
+	} else {
+		_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,result=$3,error_code=$4,error_message=$5,finished_at=$6,lease_expires_at=NULL,active_attempt_id=NULL,payload=payload||$7::jsonb WHERE id=$1`, jobID, next, result, errorCode, errorMessage, finished, encoded)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0),last_seen_at=now() WHERE id=$1`, runnerID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ReapExpired ends attempts whose lease ran out and jobs whose cancellation
+// no runner has confirmed. An expired attempt is retried while attempts
+// remain, as in the main app.
+func (s *Store) ReapExpired(ctx context.Context) error {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id,runner_id,attempt_number,max_attempts,cancel_requested FROM phase3.jobs WHERE state IN ('assigned','running') AND ((lease_expires_at IS NOT NULL AND lease_expires_at<=now()) OR cancel_requested) ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		return err
+	}
+	type expired struct {
+		id, runner    uuid.UUID
+		attempts, max int
+		cancel        bool
+	}
+	var jobs []expired
+	for rows.Next() {
+		var item expired
+		if err := rows.Scan(&item.id, &item.runner, &item.attempts, &item.max, &item.cancel); err != nil {
+			rows.Close()
+			return err
+		}
+		jobs = append(jobs, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range jobs {
+		if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0) WHERE id=$1`, item.runner); err != nil {
+			return err
+		}
+		state, errorCode, errorMessage := "queued", "lease_expired", "attempt lease expired; job requeued"
+		switch {
+		case item.cancel:
+			state, errorCode, errorMessage = "canceled", "canceled", "job canceled"
+		case item.attempts >= item.max:
+			state, errorMessage = "failed", "attempt lease expired; retry limit reached"
+		}
+		var err error
+		if state == "queued" {
+			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
+		} else {
+			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$3,error_message=$4,finished_at=now() WHERE id=$1`, item.id, state, errorCode, errorMessage)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// ---------------------------------------------------------------- jobs
+
+// parseLine reads username:password:cookie. The username and the password
+// may be empty: an account that has not run Phase 3 has neither yet.
+func parseLine(row string) (map[string]any, error) {
+	row = strings.TrimSpace(row)
+	fields := strings.SplitN(row, ":", 3)
+	if len(fields) != 3 || fields[2] == "" || strings.ContainsAny(row, " \t\r") || hasControl(row) {
+		return nil, fmt.Errorf("expected username:password:<cookie>")
+	}
+	return map[string]any{"username": fields[0], "password": fields[1], "cookie": fields[2]}, nil
+}
+
+func hasControl(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+type ImportResult struct {
+	Inserted   int
+	Duplicates int
+	Invalid    int
+	Errors     []domain.ImportError
+}
+
+// InsertAccounts creates one job per line. A line whose cookie already has
+// an active job counts as a duplicate; an unreadable one is reported by line.
+func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID) (ImportResult, error) {
+	result := ImportResult{}
+	if runnerID != nil {
+		var exists bool
+		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
+			return result, err
+		}
+		if !exists {
+			return result, ErrNotFound
+		}
+	}
+	for i, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		account, err := parseLine(line)
+		if err != nil {
+			result.Invalid++
+			result.Errors = append(result.Errors, domain.ImportError{Line: i + 1, Message: err.Error()})
+			continue
+		}
+		payload, err := json.Marshal(account)
+		if err != nil {
+			return result, err
+		}
+		tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,requested_runner_id,payload,cookie_hash,max_attempts) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, uuid.New(), runnerID, payload, cookieHash(account["cookie"].(string)), maxAttempts)
+		if err != nil {
+			return result, err
+		}
+		if tag.RowsAffected() == 1 {
+			result.Inserted++
+		} else {
+			result.Duplicates++
+		}
+	}
+	return result, nil
+}
+
+// CopyConsistent creates a job for every account of the main app that
+// finished Phase 1 and Phase 2 (state persistent, a cookie, no username yet)
+// and has no Phase 3 job. It reads the main tables and never writes them.
+func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int) (int, error) {
+	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,max_attempts)
+		SELECT gen_random_uuid(),r.id,jsonb_build_object('username',COALESCE(r.username,''),'password',COALESCE(r.password,''),'cookie',r.cookie),encode(sha256(convert_to(r.cookie,'UTF8')),'hex'),$1
+		FROM roblox_accounts r
+		WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>'' AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
+		ON CONFLICT DO NOTHING`, maxAttempts)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (s *Store) GetJob(ctx context.Context, id uuid.UUID) (Job, error) {
+	return scanJob(s.DB.QueryRow(ctx, `SELECT `+jobColumns+` FROM phase3.jobs WHERE id=$1`, id))
+}
+
+func (s *Store) JobEvents(ctx context.Context, jobID uuid.UUID) ([]domain.JobEvent, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id,attempt_id,level,phase,message,data,created_at FROM phase3.job_events WHERE job_id=$1 ORDER BY id LIMIT 1000`, jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.JobEvent{}
+	for rows.Next() {
+		var e domain.JobEvent
+		var data []byte
+		if err := rows.Scan(&e.ID, &e.AttemptID, &e.Level, &e.Phase, &e.Message, &data, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		if len(data) > 0 {
+			if err := json.Unmarshal(data, &e.Data); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListJobs(ctx context.Context, state, query string, limit, offset int) ([]Job, error) {
+	rows, err := s.DB.Query(ctx, `SELECT `+jobColumns+` FROM phase3.jobs WHERE ($1='' OR state=$1) AND ($2='' OR payload->>'username' ILIKE '%'||$2||'%' OR id::text LIKE $2||'%') ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4`, state, query, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Job{}
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Summary(ctx context.Context) (map[string]int, error) {
+	rows, err := s.DB.Query(ctx, `SELECT state,count(*) FROM phase3.jobs GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{"queued": 0, "assigned": 0, "running": 0, "succeeded": 0, "failed": 0, "canceled": 0}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, err
+		}
+		out[state] = count
+	}
+	return out, rows.Err()
+}
+
+type CancelTarget = store.CancelTarget
+
+func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return CancelTarget{}, err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	var runner, attempt *uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT state,runner_id,active_attempt_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &runner, &attempt)
+	if err != nil {
+		return CancelTarget{}, isNotFound(err)
+	}
+	if state != "queued" && state != "assigned" && state != "running" {
+		return CancelTarget{}, ErrNotFound
+	}
+	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
+	if state != "queued" {
+		if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0) WHERE id=$1`, *runner); err != nil {
+			return CancelTarget{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL WHERE id=$1`, id); err != nil {
+		return CancelTarget{}, err
+	}
+	return target, tx.Commit(ctx)
+}
+
+// Retry gives a failed job one more attempt.
+func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1 AND state='failed'`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := s.GetJob(ctx, id); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) DeleteJob(ctx context.Context, id uuid.UUID) error {
+	tag, err := s.DB.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1 AND state NOT IN ('queued','assigned','running')`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := s.GetJob(ctx, id); err != nil {
+			return err
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+func text(account map[string]any, key string) string {
+	value, _ := account[key].(string)
+	return value
+}
+
+// ExportLines returns the succeeded accounts as username:password:cookie
+// lines, the format the main app imports.
+func (s *Store) ExportLines(ctx context.Context) (string, error) {
+	rows, err := s.DB.Query(ctx, `SELECT payload FROM phase3.jobs WHERE state='succeeded' ORDER BY created_at,id`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return "", err
+		}
+		var account map[string]any
+		if err := json.Unmarshal(payload, &account); err != nil {
+			return "", err
+		}
+		lines = append(lines, text(account, "username")+":"+text(account, "password")+":"+text(account, "cookie"))
+	}
+	if len(lines) > 0 {
+		lines = append(lines, "")
+	}
+	return strings.Join(lines, "\n"), rows.Err()
+}
+
+func (s *Store) ListRunners(ctx context.Context) ([]domain.Runner, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id,name,os,connected,capabilities,slot_limit,active_slots,app_version,cpu_percent,memory_percent,last_seen_at,created_at FROM phase3.runners ORDER BY name,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []domain.Runner{}
+	for rows.Next() {
+		var r domain.Runner
+		if err := rows.Scan(&r.ID, &r.Name, &r.OS, &r.Connected, &r.Capabilities, &r.SlotLimit, &r.ActiveSlots, &r.AppVersion, &r.CPUPercent, &r.MemoryPercent, &r.LastSeenAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"camoucat.local/server/internal/httpapi"
+	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/runnerhub"
 	"camoucat.local/server/internal/store"
 )
@@ -26,9 +28,22 @@ func main() {
 	runners := runnerhub.New()
 	websocketAPI := runnerhub.NewService(st, runners)
 	handler := httpapi.New(st, runners, websocketAPI)
+	phase3Store, err := phase3.NewStore(st.DB)
+	if err != nil {
+		log.Fatal(err)
+	}
+	phase3Hub := runnerhub.New()
+	phase3Routes := httpapi.Phase3Routes(phase3Store, phase3Hub)
+	combined := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v3/") {
+			phase3Routes.ServeHTTP(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
 	httpServer := &http.Server{
 		Addr:              ":3323",
-		Handler:           handler,
+		Handler:           combined,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
@@ -47,6 +62,9 @@ func main() {
 			case <-ticker.C:
 				if err := st.ReapExpired(context.Background()); err != nil {
 					log.Printf("expire jobs: %v", err)
+				}
+				if err := phase3Store.ReapExpired(context.Background()); err != nil {
+					log.Printf("expire phase3 jobs: %v", err)
 				}
 			case <-ctx.Done():
 				return
@@ -75,5 +93,6 @@ func main() {
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	runners.Close()
+	phase3Hub.Close()
 	_ = httpServer.Shutdown(shutdown)
 }

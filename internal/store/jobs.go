@@ -476,19 +476,14 @@ func (s *Store) populatePayload(ctx context.Context, tx pgx.Tx, job *domain.Job,
 }
 
 func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error {
-	if name == "" {
-		name = "runner-" + id.String()[:8]
-	}
-	if os != "linux" && os != "windows" {
-		return fmt.Errorf("os must be linux or windows")
-	}
-	if slots < 1 || slots > 1000 {
-		return fmt.Errorf("slot_limit must be between 1 and 1000")
+	name, err := RunnerRegistration(id, name, os, slots)
+	if err != nil {
+		return err
 	}
 	if capabilities == nil {
 		capabilities = []string{}
 	}
-	_, err := s.DB.Exec(ctx, `INSERT INTO runners(id,name,os,app_version,slot_limit,capabilities,connected) VALUES($1,$2,$3,$4,$5,$6,true) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,hidden=false,last_seen_at=now()`, id, name, os, version, slots, capabilities)
+	_, err = s.DB.Exec(ctx, `INSERT INTO runners(id,name,os,app_version,slot_limit,capabilities,connected) VALUES($1,$2,$3,$4,$5,$6,true) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,hidden=false,last_seen_at=now()`, id, name, os, version, slots, capabilities)
 	return err
 }
 

@@ -14,12 +14,25 @@ import (
 )
 
 type Service struct {
-	Store    *store.Store
+	Store    Store
 	Hub      *Hub
 	Upgrader websocket.Upgrader
 }
 
-func NewService(s *store.Store, h *Hub) *Service {
+// Store is what the connection loop needs from a runner registry. The main
+// app and Runner Phase 3 each implement it over their own tables, so the
+// protocol exists once.
+type Store interface {
+	RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error
+	Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment, error)
+	Heartbeat(ctx context.Context, runnerID, attemptID uuid.UUID, cpuPercent, memoryPercent float64) error
+	StartAttempt(ctx context.Context, runnerID, attemptID uuid.UUID) error
+	AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, level, phase, message string, data map[string]any) error
+	CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UUID, result map[string]any) error
+	RunnerDisconnected(ctx context.Context, id uuid.UUID)
+}
+
+func NewService(s Store, h *Hub) *Service {
 	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}}
 }
 

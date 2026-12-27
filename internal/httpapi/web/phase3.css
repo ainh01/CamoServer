@@ -1,0 +1,26 @@
+/* Runner Phase 3 tab additions on top of app.css. */
+.p3-stats {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.p3-stat {
+    min-height: 96px;
+    padding: 14px 16px;
+    cursor: default;
+}
+
+#p3-detail {
+    margin-top: 0;
+}
+
+#p3-form textarea {
+    font-family: var(--mono, monospace);
+    font-size: 12px;
+    resize: vertical;
+}
+
+@media (max-width: 760px) {
+    .p3-stats {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}

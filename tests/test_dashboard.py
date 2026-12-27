@@ -26,6 +26,10 @@ class Dashboard(unittest.TestCase):
         self.failed = False
         self.bulk_requests = []
         self.google_requests = []
+        self.phase3_requests = []
+        self.phase3_export = False
+        self.phase3_delayed_route = None
+        self.phase3_delayed_id = ''
         self.download_links = [
             {'slot': 'runner', 'download_url': 'https://gofile.io/d/44IXD8VD',
              'docs_url': 'https://vtask.fun/bRkhfy', 'updated_at': '2026-12-20T18:00:00Z'},
@@ -33,6 +37,9 @@ class Dashboard(unittest.TestCase):
              'docs_url': 'https://vtask.fun/HZcE03', 'updated_at': '2026-12-20T18:00:00Z'},
         ]
         self.page.route('**/*', self.respond)
+        # Tests trigger refreshes explicitly; background polling would hide
+        # out-of-order responses before an assertion can observe them.
+        self.page.add_init_script('window.setInterval = () => 0;')
         self.page.goto('http://dashboard.test/')
         self.page.wait_for_function('state.lastLoaded > 0 && !state.busy', timeout=3000)
 
@@ -40,8 +47,55 @@ class Dashboard(unittest.TestCase):
         parsed = urlparse(route.request.url)
         path = parsed.path.removeprefix('/')
         query = parse_qs(parsed.query)
-        if path in ('', 'app.css', 'app.js'):
+        if path in ('', 'app.css', 'app.js', 'phase3.css', 'phase3.js'):
             route.fulfill(path=WEB / (path or 'index.html'))
+        elif path == 'api/v3/summary':
+            route.fulfill(status=200, json={'queued': 1, 'assigned': 0, 'running': 1, 'succeeded': 2, 'failed': 0, 'canceled': 0})
+        elif path == 'api/v3/runners':
+            route.fulfill(status=200, json={'items': [
+                {'id': '44444444-4444-4444-4444-444444444444', 'name': 'p3-machine', 'connected': True,
+                 'slot_limit': 4, 'active_slots': 1, 'cpu_percent': 12, 'memory_percent': 34,
+                 'last_seen_at': '2026-12-20T18:00:00Z'},
+            ]})
+        elif path == 'api/v3/jobs':
+            if route.request.method == 'POST':
+                route.fulfill(status=201, json={'inserted': 2, 'duplicates': 1, 'invalid': 0, 'errors': []})
+            else:
+                self.phase3_requests.append(query)
+                route.fulfill(status=200, json={'items': [
+                    {'id': '55555555-5555-5555-5555-555555555555', 'state': 'running',
+                     'roblox_username': 'p3-user', 'runner_id': '44444444-4444-4444-4444-444444444444',
+                     'attempt_number': 1, 'max_attempts': 3, 'error_message': '',
+                     'created_at': '2026-12-20T18:00:00Z', 'finished_at': None},
+                    {'id': '77777777-7777-7777-7777-777777777777', 'state': 'queued',
+                     'roblox_username': 'second-user', 'attempt_number': 0, 'max_attempts': 3,
+                     'error_message': '', 'created_at': '2026-12-20T17:00:00Z', 'finished_at': None},
+                ]})
+        elif path == 'api/v3/jobs/copy-consistent':
+            route.fulfill(status=201, json={'copied': 2})
+        elif path == 'api/v3/jobs/export':
+            self.phase3_export = True
+            route.fulfill(status=200, content_type='text/plain', body='p3-user:p3-pass:p3-cookie\n')
+        elif path in ('api/v3/jobs/55555555-5555-5555-5555-555555555555',
+                      'api/v3/jobs/77777777-7777-7777-7777-777777777777'):
+            if self.phase3_delayed_id and self.phase3_delayed_id in path:
+                self.phase3_delayed_route = route
+                return
+            second = path.endswith('77777777-7777-7777-7777-777777777777')
+            route.fulfill(status=200, json={
+                'id': '77777777-7777-7777-7777-777777777777' if second else '55555555-5555-5555-5555-555555555555',
+                'state': 'queued' if second else 'running',
+                'roblox_username': 'second-user' if second else 'p3-user',
+                'runner_id': None if second else '44444444-4444-4444-4444-444444444444',
+                'attempt_number': 0 if second else 1, 'max_attempts': 3,
+                'error_message': '', 'created_at': '2026-12-20T18:00:00Z'})
+        elif path in ('api/v3/jobs/55555555-5555-5555-5555-555555555555/events',
+                      'api/v3/jobs/77777777-7777-7777-7777-777777777777/events'):
+            items = [] if '77777777' in path else [
+                {'id': 1, 'attempt_id': '66666666-6666-6666-6666-666666666666', 'level': 'info',
+                 'phase': 'phase3', 'message': 'registered', 'created_at': '2026-12-20T18:00:01Z'},
+            ]
+            route.fulfill(status=200, json={'items': items})
         elif path == 'api/v1/roblox-accounts/bulk':
             self.bulk_requests.append(query)
             body = (
@@ -159,6 +213,57 @@ class Dashboard(unittest.TestCase):
         page.click('#roblox-archive-load')
         expect(page.locator('#roblox-archive-text')).to_have_value('archived-user:matkhau:archived-cookie\n')
         expect(page.locator('#roblox-archive-msg')).to_contain_text('Loaded 1 archived row')
+
+    def test_phase3_tab(self):
+        page = self.page
+        page.click('[data-page=phase3]')
+        expect(page.locator('#page-phase3')).to_be_visible()
+        expect(page.locator('#p3-stats')).to_contain_text('Succeeded')
+        expect(page.locator('#p3-jobs-body')).to_contain_text('p3-user')
+        expect(page.locator('#p3-jobs-body')).to_contain_text('1/3')
+        expect(page.locator('#p3-jobs-body')).to_contain_text('p3-machine')
+        expect(page.locator('#p3-runners-body')).to_contain_text('1 of 4')
+        with page.expect_request(
+            lambda request: '/api/v3/jobs?' in request.url and 'state=failed' in request.url
+        ):
+            page.select_option('#p3-state', 'failed')
+        expect(page.locator('#p3-jobs-body')).to_contain_text('p3-user')
+        page.click('#p3-jobs-body button:has-text("Details")')
+        expect(page.locator('#p3-detail')).to_contain_text('registered')
+        page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v3/jobs') and request.method == 'POST'
+        ) as request_info:
+            page.click('#p3-submit')
+        self.assertEqual(json.loads(request_info.value.post_data), {
+            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3})
+        expect(page.locator('#p3-msg')).to_contain_text('Created 2')
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v3/jobs/copy-consistent') and request.method == 'POST'
+        ):
+            page.click('#p3-copy')
+        expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
+        with page.expect_download() as download_info:
+            page.click('#p3-export')
+        self.assertEqual(download_info.value.suggested_filename, 'phase3-succeeded.txt')
+        self.assertTrue(self.phase3_export)
+        self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+
+    def test_phase3_detail_ignores_stale_response(self):
+        page = self.page
+        page.click('[data-page=phase3]')
+        self.phase3_delayed_id = '55555555-5555-5555-5555-555555555555'
+        with page.expect_request(lambda request: request.url.endswith('/api/v3/jobs/' + self.phase3_delayed_id)):
+            page.locator('#p3-jobs-body button:has-text("Details")').nth(0).click()
+        self.assertIsNotNone(self.phase3_delayed_route)
+        page.locator('#p3-jobs-body button:has-text("Details")').nth(1).click()
+        expect(page.locator('#p3-detail')).to_contain_text('second-user')
+        self.phase3_delayed_route.fulfill(status=200, json={
+            'id': self.phase3_delayed_id, 'state': 'running', 'roblox_username': 'p3-user',
+            'attempt_number': 1, 'max_attempts': 3, 'error_message': '',
+            'created_at': '2026-12-20T18:00:00Z'})
+        expect(page.locator('#p3-detail')).to_contain_text('second-user')
+        expect(page.locator('#p3-detail')).not_to_contain_text('p3-user')
 
     def test_download_tab(self):
         page = self.page

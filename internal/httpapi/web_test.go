@@ -18,6 +18,8 @@ func TestWebUIServed(t *testing.T) {
 		{"/", "<title>Camoucat Control</title>"},
 		{"/app.js", "/api/v1/jobs"},
 		{"/app.css", ".topbar"},
+		{"/phase3.js", "/api/v3"},
+		{"/phase3.css", ".p3-stats"},
 	} {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, asset.path, nil))
