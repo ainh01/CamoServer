@@ -40,7 +40,21 @@ type Store struct {
 // create the phase3 schema. No WebSocket survives a process restart, so
 // every stored connected flag is stale.
 func NewStore(db *pgxpool.Pool) (*Store, error) {
-	if _, err := db.Exec(context.Background(), `UPDATE phase3.runners SET connected=false WHERE connected`); err != nil {
+	ctx := context.Background()
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	// No WebSocket survives a process restart: every stored connection is
+	// stale, and the work it held must be queued again immediately.
+	if err := requeueActiveJobs(ctx, tx, nil, "server_restarted", "server restarted; attempt requeued"); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &Store{DB: db}, nil
@@ -142,12 +156,108 @@ func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version
 	if capabilities == nil {
 		capabilities = []string{}
 	}
-	_, err = s.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected) VALUES($1,$2,$3,$4,$5,$6,true) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,last_seen_at=now()`, id, name, os, version, slots, capabilities)
-	return err
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// A reconnecting runner has forgotten its previous in-memory attempts.
+	// Requeue them before registering the new connection so no stale lease or
+	// slot survives a dropped/replaced WebSocket.
+	if err := requeueActiveJobs(ctx, tx, &id, "runner_reconnected", "runner reconnected; stale attempt requeued"); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected,active_slots) VALUES($1,$2,$3,$4,$5,$6,true,0) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,active_slots=0,last_seen_at=now()`, id, name, os, version, slots, capabilities); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
-	_, _ = s.DB.Exec(ctx, `UPDATE phase3.runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0,last_seen_at=now() WHERE id=$1`, id); err != nil {
+		return
+	}
+	if err = requeueActiveJobs(ctx, tx, &id, "runner_disconnected", "runner disconnected; job requeued"); err != nil {
+		return
+	}
+	_ = tx.Commit(ctx)
+}
+
+// requeueActiveJobs releases every active attempt of one runner (or of all
+// runners when runnerID is nil) without consuming an attempt. A disconnect or
+// reconnect is infrastructure loss, not an account failure.
+func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, errorCode, errorMessage string) error {
+	query := `SELECT id,active_attempt_id,cancel_requested,roblox_account_id FROM phase3.jobs WHERE state IN ('assigned','running')`
+	args := []any{}
+	if runnerID != nil {
+		query += ` AND runner_id=$1`
+		args = append(args, *runnerID)
+	}
+	query += ` ORDER BY created_at,id FOR UPDATE`
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	type activeJob struct {
+		id      uuid.UUID
+		attempt *uuid.UUID
+		cancel  bool
+		account *uuid.UUID
+	}
+	var jobs []activeJob
+	for rows.Next() {
+		var item activeJob
+		if err := rows.Scan(&item.id, &item.attempt, &item.cancel, &item.account); err != nil {
+			rows.Close()
+			return err
+		}
+		jobs = append(jobs, item)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, item := range jobs {
+		code, message := errorCode, errorMessage
+		state := "queued"
+		if item.cancel {
+			state, code, message = "canceled", "canceled", "job canceled"
+		}
+		if state == "queued" {
+			if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,attempt_number=GREATEST(attempt_number-1,0),error_code=$2,error_message=$3 WHERE id=$1`, item.id, code, message); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,finished_at=now() WHERE id=$1`, item.id, code, message); err != nil {
+				return err
+			}
+			if item.account != nil {
+				if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *item.account); err != nil {
+					return err
+				}
+			}
+		}
+		if item.attempt != nil {
+			level, phase := "error", "lease"
+			if state == "canceled" {
+				level, phase = "warning", "cancel"
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,$3,$4,$5,$6)`, item.id, *item.attempt, level, phase, code+": "+message, map[string]any{"state": state, "reason": errorCode}); err != nil {
+				return err
+			}
+		}
+	}
+	if runnerID != nil {
+		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=0 WHERE id=$1`, *runnerID)
+	} else {
+		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=0`)
+	}
+	return err
 }
 
 func (s *Store) QueuePaused(ctx context.Context) (bool, error) {
@@ -311,6 +421,78 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	return nil
 }
 
+// successUpdates extracts the account fields a successful result may replace.
+func successUpdates(result map[string]any) map[string]any {
+	updates := map[string]any{}
+	for _, field := range []string{"username", "password", "roblox_cookie"} {
+		if value, _ := result[field].(string); value != "" {
+			key := field
+			if key == "roblox_cookie" {
+				key = "cookie"
+			}
+			updates[key] = value
+		}
+	}
+	return updates
+}
+
+// validateSuccessResult checks a success against the job cookie and merges
+// the result's fields into the copied account.
+func validateSuccessResult(payload []byte, originalHash string, result map[string]any, updates map[string]any) (map[string]any, error) {
+	var account map[string]any
+	if err := json.Unmarshal(payload, &account); err != nil {
+		return nil, err
+	}
+	finishAcc, _ := account["finish_acc"].(bool)
+	originalCookie := text(account, "cookie")
+	resultCookie, _ := result["roblox_cookie"].(string)
+	if resultCookie == "" {
+		return nil, fmt.Errorf("a successful result must include roblox_cookie")
+	}
+	if finishAcc {
+		if cookieHash(resultCookie) == originalHash {
+			return nil, fmt.Errorf("finish_acc success requires a rotated cookie")
+		}
+		expectedUID := cookieUID(originalCookie)
+		if expectedUID == "" {
+			return nil, fmt.Errorf("finish_acc job cookie has no uid to verify")
+		}
+		verifiedUID, _ := result["verified_uid"].(string)
+		if verifiedUID == "" {
+			return nil, fmt.Errorf("finish_acc success must include verified_uid")
+		}
+		if verifiedUID != expectedUID {
+			return nil, fmt.Errorf("verified_uid does not match the job cookie")
+		}
+		if rotatedUID := cookieUID(resultCookie); rotatedUID != "" && rotatedUID != expectedUID {
+			return nil, fmt.Errorf("rotated cookie belongs to another account")
+		}
+	} else if cookieHash(resultCookie) != originalHash {
+		return nil, fmt.Errorf("a successful result must use the job cookie")
+	}
+	for key, value := range updates {
+		account[key] = value
+	}
+	if text(account, "username") == "" || text(account, "password") == "" || text(account, "cookie") == "" {
+		return nil, fmt.Errorf("a successful result must leave username, password and cookie non-empty")
+	}
+	return account, nil
+}
+
+func updateHarvestedAccount(ctx context.Context, tx pgx.Tx, robloxAccountID *uuid.UUID, account map[string]any) error {
+	if robloxAccountID == nil {
+		return nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE roblox_accounts SET username=$2,password=$3,cookie=$4,state='harvested',harvest_text=$2||':'||$3||':'||$4,deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *robloxAccountID, text(account, "username"), text(account, "password"), text(account, "cookie"))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("copied account is no longer consistent")
+	}
+	return nil
+}
+
 // CompleteAttempt finalizes the active attempt of a job. A success must carry
 // the job's cookie and the uid the worker proved it logged in as; a finish_acc
 // job must carry a rotated cookie instead. What a success does not carry keeps
@@ -325,15 +507,7 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	}
 	updates := map[string]any{}
 	if outcome == "succeeded" {
-		for _, field := range []string{"username", "password", "roblox_cookie"} {
-			if value, _ := result[field].(string); value != "" {
-				key := field
-				if key == "roblox_cookie" {
-					key = "cookie"
-				}
-				updates[key] = value
-			}
-		}
+		updates = successUpdates(result)
 	}
 	encoded, err := json.Marshal(updates)
 	if err != nil {
@@ -360,51 +534,12 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 		return nil
 	}
 	if outcome == "succeeded" {
-		var account map[string]any
-		if err := json.Unmarshal(payload, &account); err != nil {
+		account, err := validateSuccessResult(payload, originalHash, result, updates)
+		if err != nil {
 			return err
 		}
-		finishAcc, _ := account["finish_acc"].(bool)
-		originalCookie := text(account, "cookie")
-		resultCookie, _ := result["roblox_cookie"].(string)
-		if resultCookie == "" {
-			return fmt.Errorf("a successful result must include roblox_cookie")
-		}
-		if finishAcc {
-			if cookieHash(resultCookie) == originalHash {
-				return fmt.Errorf("finish_acc success requires a rotated cookie")
-			}
-			expectedUID := cookieUID(originalCookie)
-			if expectedUID == "" {
-				return fmt.Errorf("finish_acc job cookie has no uid to verify")
-			}
-			verifiedUID, _ := result["verified_uid"].(string)
-			if verifiedUID == "" {
-				return fmt.Errorf("finish_acc success must include verified_uid")
-			}
-			if verifiedUID != expectedUID {
-				return fmt.Errorf("verified_uid does not match the job cookie")
-			}
-			if rotatedUID := cookieUID(resultCookie); rotatedUID != "" && rotatedUID != expectedUID {
-				return fmt.Errorf("rotated cookie belongs to another account")
-			}
-		} else if cookieHash(resultCookie) != originalHash {
-			return fmt.Errorf("a successful result must use the job cookie")
-		}
-		for key, value := range updates {
-			account[key] = value
-		}
-		if text(account, "username") == "" || text(account, "password") == "" || text(account, "cookie") == "" {
-			return fmt.Errorf("a successful result must leave username, password and cookie non-empty")
-		}
-		if robloxAccountID != nil {
-			tag, err := tx.Exec(ctx, `UPDATE roblox_accounts SET username=$2,password=$3,cookie=$4,state='harvested',harvest_text=$2||':'||$3||':'||$4,deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *robloxAccountID, text(account, "username"), text(account, "password"), text(account, "cookie"))
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() != 1 {
-				return fmt.Errorf("copied account is no longer consistent")
-			}
+		if err := updateHarvestedAccount(ctx, tx, robloxAccountID, account); err != nil {
+			return err
 		}
 	}
 	// A failed attempt returns to the queue while attempts remain; a canceled
@@ -443,9 +578,72 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	return tx.Commit(ctx)
 }
 
-// ReapExpired ends attempts whose lease ran out and jobs whose cancellation
-// no runner has confirmed. An expired attempt is retried while attempts
-// remain, as in the main app.
+// CompleteLateResult accepts a result whose lease expired or whose runner was
+// disconnected before the server processed it. A late success is still a real
+// finished account and must not be discarded; a late failure/cancel is
+// acknowledged without changing the already-requeued job. The runner receives
+// an explicit error when the attempt is still owned by a different attempt.
+func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error {
+	outcome, _ := result["outcome"].(string)
+	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
+		return fmt.Errorf("invalid outcome")
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	var attempts int
+	var payload []byte
+	var originalHash string
+	var robloxAccountID, activeAttempt *uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT state,attempt_number,payload,cookie_hash,roblox_account_id,active_attempt_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, jobID).Scan(&state, &attempts, &payload, &originalHash, &robloxAccountID, &activeAttempt)
+	if err != nil {
+		return isNotFound(err)
+	}
+	if state == "succeeded" || state == "failed" || state == "canceled" {
+		return tx.Commit(ctx)
+	}
+	if activeAttempt != nil {
+		return fmt.Errorf("attempt is not active")
+	}
+	if outcome != "succeeded" {
+		return tx.Commit(ctx)
+	}
+	var known bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.job_events WHERE job_id=$1 AND attempt_id=$2)`, jobID, attemptID).Scan(&known); err != nil {
+		return err
+	}
+	if !known {
+		return fmt.Errorf("attempt is not active")
+	}
+	updates := successUpdates(result)
+	account, err := validateSuccessResult(payload, originalHash, result, updates)
+	if err != nil {
+		return err
+	}
+	if err := updateHarvestedAccount(ctx, tx, robloxAccountID, account); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(updates)
+	if err != nil {
+		return err
+	}
+	errorCode, _ := result["error_code"].(string)
+	errorMessage, _ := result["error_message"].(string)
+	if _, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='succeeded',result=$2,error_code=$3,error_message=$4,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL,runner_id=$5,payload=payload||$6::jsonb WHERE id=$1`, jobID, result, errorCode, errorMessage, runnerID, encoded); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'info','result',$3,$4)`, jobID, attemptID, fmt.Sprintf("late attempt %d succeeded", attempts), map[string]any{"outcome": "succeeded", "late": true}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ReapExpired requeues attempts whose lease ran out and finalizes jobs whose
+// cancellation no runner confirmed. Lease expiry is infrastructure loss, not
+// an account failure, so it does not consume an attempt.
 func (s *Store) ReapExpired(ctx context.Context) error {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -481,15 +679,12 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 			return err
 		}
 		state, errorCode, errorMessage := "queued", "lease_expired", "attempt lease expired; job requeued"
-		switch {
-		case item.cancel:
+		if item.cancel {
 			state, errorCode, errorMessage = "canceled", "canceled", "job canceled"
-		case item.attempts >= item.max:
-			state, errorMessage = "failed", "attempt lease expired; retry limit reached"
 		}
 		var err error
 		if state == "queued" {
-			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
+			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,attempt_number=GREATEST(attempt_number-1,0),error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$3,error_message=$4,finished_at=now() WHERE id=$1`, item.id, state, errorCode, errorMessage)
 			if err == nil && state != "succeeded" && item.account != nil {
@@ -725,30 +920,34 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 		return CancelTarget{}, ErrNotFound
 	}
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
-	if state != "queued" {
-		if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0) WHERE id=$1`, *runner); err != nil {
+	if state == "queued" {
+		if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL WHERE id=$1`, id); err != nil {
 			return CancelTarget{}, err
 		}
+		if account != nil {
+			if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+				return CancelTarget{}, err
+			}
+		}
+		return target, tx.Commit(ctx)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL WHERE id=$1`, id); err != nil {
+	// An active attempt is canceled only after the runner confirms (or the
+	// reaper times it out): the slot stays held until then, and the job stays
+	// retryable.
+	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET cancel_requested=true,error_code='cancel_requested',error_message='cancellation requested' WHERE id=$1`, id); err != nil {
 		return CancelTarget{}, err
 	}
-	if account != nil {
-		if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
-			return CancelTarget{}, err
-		}
-	}
 	if attempt != nil {
-		if _, err := tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'warning','cancel','job canceled',$3)`, id, *attempt, map[string]any{}); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'warning','cancel','job cancel requested',$3)`, id, *attempt, map[string]any{"cancel_requested": true}); err != nil {
 			return CancelTarget{}, err
 		}
 	}
 	return target, tx.Commit(ctx)
 }
 
-// Retry gives a failed job one more attempt.
+// Retry gives a failed or canceled job one more attempt.
 func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1 AND state='failed'`, id)
+	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,cancel_requested=false,result=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1 AND state IN ('failed','canceled')`, id)
 	if err != nil {
 		return err
 	}

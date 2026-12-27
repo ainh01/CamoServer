@@ -32,6 +32,12 @@ type Store interface {
 	RunnerDisconnected(ctx context.Context, id uuid.UUID)
 }
 
+// LateResultStore is the optional phase3 behaviour for a result whose active
+// attempt is already gone (lease expired, runner reconnect, cancel race).
+type LateResultStore interface {
+	CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error
+}
+
 func NewService(s Store, h *Hub) *Service {
 	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}}
 }
@@ -74,7 +80,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	s.Hub.Add(id, out)
+	if s.Hub.Add(id, out) {
+		// The replaced socket's deferred Remove no longer matches the hub, so
+		// release its slots here instead of waiting for lease expiry.
+		s.Store.RunnerDisconnected(context.Background(), id)
+	}
 	defer func() {
 		if s.Hub.Remove(id, out) {
 			s.Store.RunnerDisconnected(context.Background(), id)
@@ -148,9 +158,22 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_ = s.reply(id, errorMessage(msg.MessageID, err.Error()))
 					continue
 				}
-				// The attempt was already finalized and removed (for example by
-				// job cleanup). A late result has nothing left to apply, so
-				// acknowledge it and let the runner discard its spool.
+				// A lease can expire (or a connection can drop) while a finished
+				// account is still on its way back. Phase 3 accepts a matching
+				// late success instead of throwing it away.
+				late, ok := s.Store.(LateResultStore)
+				if !ok || msg.JobID == uuid.Nil {
+					_ = s.reply(id, errorMessage(msg.MessageID, "attempt_not_active"))
+					continue
+				}
+				if lateErr := late.CompleteLateResult(r.Context(), id, msg.JobID, msg.AttemptID, result); lateErr != nil {
+					if errors.Is(lateErr, store.ErrNotFound) {
+						_ = s.reply(id, errorMessage(msg.MessageID, "attempt_not_active"))
+					} else {
+						_ = s.reply(id, errorMessage(msg.MessageID, lateErr.Error()))
+					}
+					continue
+				}
 			}
 			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "job.ack_result", MessageID: msg.MessageID, JobID: msg.JobID, AttemptID: msg.AttemptID})
 		default:

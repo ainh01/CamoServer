@@ -13,14 +13,16 @@ type Hub struct {
 }
 
 func New() *Hub { return &Hub{connections: map[uuid.UUID]chan []byte{}} }
-func (h *Hub) Add(id uuid.UUID, ch chan []byte) {
+func (h *Hub) Add(id uuid.UUID, ch chan []byte) bool {
 	h.mu.Lock()
 	previous := h.connections[id]
 	h.connections[id] = ch
 	h.mu.Unlock()
 	if previous != nil {
 		close(previous)
+		return true
 	}
+	return false
 }
 func (h *Hub) Remove(id uuid.UUID, ch chan []byte) bool {
 	h.mu.Lock()

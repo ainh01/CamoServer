@@ -596,7 +596,8 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 		t.Fatalf("retrying a queued job should conflict: %d", code)
 	}
 
-	// Cancel an assigned job: the runner is told and a late result is ignored.
+	// Canceling an assigned job waits for the runner confirmation and keeps
+	// the slot held until that confirmation arrives.
 	msg = p3Ready(t, conn)
 	if msg.Type != "job.assign" {
 		t.Fatalf("third assignment: %#v", msg)
@@ -607,8 +608,28 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if cancelMsg := readEnvelope(t, conn); cancelMsg.Type != "job.cancel" || cancelMsg.JobID.String() != jobID {
 		t.Fatalf("expected job.cancel, got %#v", cancelMsg)
 	}
+	if job = p3Job(t, env, jobID); job["state"] != "assigned" || job["cancel_requested"] != true {
+		t.Fatalf("cancel should wait for runner confirmation: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "canceled"}); ack.Type != "job.ack_result" {
+		t.Fatalf("cancel confirmation: %#v", ack)
+	}
 	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
 		t.Fatalf("canceled job: %#v", job)
+	}
+	// A canceled job can be retried, and a late success for the finished
+	// attempt is acknowledged without changing the canceled state.
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/retry", nil); code != http.StatusNoContent {
+		t.Fatalf("retry canceled: %d %s", code, body)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "queued" || job["cancel_requested"] != false {
+		t.Fatalf("retried canceled job: %#v", job)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/cancel", nil); code != http.StatusNoContent {
+		t.Fatalf("cancel retried queued: %d %s", code, body)
+	}
+	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
+		t.Fatalf("queued cancel: %#v", job)
 	}
 	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "u", "password": "p"}); ack.Type != "job.ack_result" {
 		t.Fatalf("late result after cancel: %#v", ack)
@@ -622,7 +643,7 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	}
 	queued = p3Queued(t, env)
 	if len(queued) != 2 {
-		t.Fatalf("expected two queued jobs beside the assigned one: %#v", queued)
+		t.Fatalf("expected two queued jobs: %#v", queued)
 	}
 	second := queued[0]["id"].(string)
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+second+"/cancel", nil); code != http.StatusNoContent {
@@ -680,7 +701,7 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	if firstWork["finish_acc"] != false {
 		t.Fatalf("default finish_acc should be false: %#v", firstWork)
 	}
-	connB, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
+	connB, runnerB := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
 	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
 		t.Fatalf("runner ahead of an idle one took more work: %#v", msg)
 	}
@@ -702,8 +723,8 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	}
 	expire(first.JobID)
 	job := p3Job(t, env, first.JobID.String())
-	if job["state"] != "queued" || job["error_code"] != "lease_expired" || job["attempt_number"].(float64) != 1 {
-		t.Fatalf("expired attempt should requeue: %#v", job)
+	if job["state"] != "queued" || job["error_code"] != "lease_expired" || job["attempt_number"].(float64) != 0 {
+		t.Fatalf("expired attempt should requeue without consuming an attempt: %#v", job)
 	}
 	if ack := p3Result(t, connA, first, map[string]any{"outcome": "failed"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack for stale attempt, got %#v", ack)
@@ -722,14 +743,22 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	if msg.Type != "job.assign" || msg.JobID != first.JobID {
 		t.Fatalf("requeued job should go to the runner with less work: %#v", msg)
 	}
-	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 2 {
+	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 1 {
 		t.Fatalf("second attempt: %#v", job)
 	}
-	// Attempts exhausted by expiry: the job fails for good.
+	// Expiry is infrastructure loss, so it requeues again instead of failing.
 	expire(first.JobID)
 	job = p3Job(t, env, first.JobID.String())
-	if job["state"] != "failed" || !strings.Contains(job["error_message"].(string), "retry limit") {
-		t.Fatalf("exhausted lease should fail: %#v", job)
+	if job["state"] != "queued" || job["attempt_number"].(float64) != 0 {
+		t.Fatalf("repeated lease expiry should still requeue: %#v", job)
+	}
+	// A late success from the expired attempt is accepted by job id.
+	if err := env.store.CompleteLateResult(ctx, runnerB, first.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": cookieA}); err != nil {
+		t.Fatalf("late success: %v", err)
+	}
+	job = p3Job(t, env, first.JobID.String())
+	if job["state"] != "succeeded" {
+		t.Fatalf("late success should finalize the job: %#v", job)
 	}
 	// A's third job is still running: its slots are still held.
 	var active int
@@ -807,7 +836,7 @@ func TestPhase3HotPathIndexes(t *testing.T) {
 	}
 }
 
-func TestPhase3DisconnectHoldsSlotUntilLeaseExpires(t *testing.T) {
+func TestPhase3DisconnectRequeuesImmediately(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
 	if code, body := p3Create(t, env, "u:p:cookie_d", 3); code != http.StatusCreated {
@@ -833,22 +862,64 @@ func TestPhase3DisconnectHoldsSlotUntilLeaseExpires(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if active != 1 {
-		t.Fatalf("the leased job keeps its slot until the lease expires, active_slots=%d", active)
+	if active != 0 {
+		t.Fatalf("disconnect must free the slot immediately, active_slots=%d", active)
 	}
-	// The attempt is still leased until it expires, then it is requeued.
-	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=$1`, msg.JobID); err != nil {
-		t.Fatal(err)
+	job := p3Job(t, env, msg.JobID.String())
+	if job["state"] != "queued" || job["error_code"] != "runner_disconnected" || job["attempt_number"].(float64) != 0 {
+		t.Fatalf("disconnect must requeue immediately: %#v", job)
 	}
-	if err := env.store.ReapExpired(ctx); err != nil {
-		t.Fatal(err)
+	if err := env.store.CompleteLateResult(ctx, runnerID, msg.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": "cookie_d"}); err != nil {
+		t.Fatalf("late success after disconnect: %v", err)
 	}
-	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "queued" {
-		t.Fatalf("expired attempt of a disconnected runner should requeue: %#v", job)
+	if job = p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
+		t.Fatalf("late success should finish the requeued job: %#v", job)
 	}
+}
+
+func TestPhase3ReplacedConnectionReleasesSlots(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if code, body := p3Create(t, env, "u:p:cookie_replace", 3); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	runnerID := uuid.New()
+	open := func() *websocket.Conn {
+		wsURL := "ws" + strings.TrimPrefix(env.phaseURL, "http") + "/api/v3/ws?runner_id=" + runnerID.String()
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	first := open()
+	sendEnvelope(t, first, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": "machine", "os": "windows", "app_version": "dev", "slot_limit": 1, "capabilities": []string{}})},)
+	if welcome := readEnvelope(t, first); welcome.Type != "runner.welcome" {
+		t.Fatalf("welcome: %#v", welcome)
+	}
+	msg := p3Ready(t, first)
+	if msg.Type != "job.assign" {
+		t.Fatalf("assign: %#v", msg)
+	}
+	// A second socket replaces the first before sending hello.
+	second := open()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		job := p3Job(t, env, msg.JobID.String())
+		if job["state"] == "queued" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("replaced connection did not requeue job: %#v", job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var active int
 	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerID).Scan(&active); err != nil || active != 0 {
-		t.Fatalf("requeue must free the slot: %d %v", active, err)
+		t.Fatalf("replaced connection active_slots=%d err=%v", active, err)
 	}
+	_ = second
 }
 
 func TestPhase3QueuePause(t *testing.T) {

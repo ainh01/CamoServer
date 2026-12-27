@@ -11,8 +11,12 @@ func TestHubReplacementAndClose(t *testing.T) {
 	id := uuid.New()
 	first := make(chan []byte, 1)
 	second := make(chan []byte, 1)
-	hub.Add(id, first)
-	hub.Add(id, second)
+	if hub.Add(id, first) {
+		t.Fatal("first connection was reported as a replacement")
+	}
+	if !hub.Add(id, second) {
+		t.Fatal("replacement connection was not reported")
+	}
 	if _, ok := <-first; ok {
 		t.Fatal("replaced connection queue remained open")
 	}

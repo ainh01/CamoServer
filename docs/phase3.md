@@ -58,9 +58,11 @@ One more button in the tab bar, one page, one script file. The page has:
   become harvested, the rest archived).
 - **All jobs:** username, state, runner, attempt, error, created, finished.
   Filters by state and text. Actions: **Cancel** for a queued or active job,
-  **Retry** for a failed job, **Delete** for a job that is not running. A
-  running job can be cancelled. Cancellation finalizes that job immediately;
-  its late result is acknowledged and ignored.
+  **Retry** for a failed or canceled job, **Delete** for a job that is not
+  running. A queued job is canceled immediately. An active job is marked
+  `cancel_requested` and finalized only after the runner confirms or the
+  reaper times it out; its slot stays held until then. A late success that
+  arrives while the job is still requeued is applied instead of discarded.
 - **Job detail:** state, runner, attempt, finish-acc flag, error and the events
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
@@ -154,10 +156,13 @@ Rules:
   rewritten when the result carries a rotated cookie, so a rotated cookie
   cannot collide with another job.
 - A failed attempt is retried until `attempt_number` reaches `max_attempts`;
-  then the job is `failed` for good, and **Retry** gives it one more attempt.
-- A lease expires two minutes after its last renewal. The server then counts
-  the attempt as failed and requeues the job if attempts remain.
-- On server start every Phase 3 runner is set to `connected = false`.
+  then the job is `failed` for good, and **Retry** gives it another attempt.
+  A canceled job can also be retried.
+- Infrastructure loss does not consume an attempt: when a runner disconnects,
+  reconnects, or a lease expires without a result, its assigned/running jobs
+  return to `queued`, the runner's `active_slots` resets, and the attempt
+  counter is restored. On server start every stored runner is disconnected
+  and all active attempts are requeued the same way.
 - When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;
   attempts already leased continue until the runner reports their result.
 - A job copied from the main app is copied once; its `roblox_account_id` is a
@@ -188,9 +193,12 @@ embedded uid belongs to another account is rejected. `CompleteAttempt` merges
 `username`, `password` and `roblox_cookie` (stored as `cookie`) into the job
 payload on success. The merged account must have a non-empty username,
 password and cookie; otherwise the attempt stays active and the runner can
-send a corrected result. A result for a finished job or a stale attempt is
-acknowledged and ignored. A canceled job's result is acknowledged and the job
-stays `canceled`.
+send a corrected result. A result for a finished job or an attempt superseded by another attempt is
+rejected with an explicit `attempt_not_active` error, never acknowledged. A
+late success whose job is queued again (lease expired, disconnect, reconnect)
+is validated by `job_id` and accepted; a late failure/cancel for a requeued
+job is acknowledged without changing it. A canceled job's result is
+acknowledged and the job stays `canceled`.
 
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
