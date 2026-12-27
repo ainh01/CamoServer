@@ -11,14 +11,26 @@ an untrusted network.
 
 ## Run with Docker Compose
 
+Fresh start (build the server image, start PostgreSQL and the server):
+
 ```sh
 docker compose up -d --build
 ```
 
-The server listens on `:3323` inside the container and Compose publishes it on
-the host loopback only (`127.0.0.1:3323:3323`), so a local reverse proxy can
-reach it without exposing the port directly. The development API is
-unauthenticated; anyone who reaches it can control the server.
+Rebuild and redeploy only the server against the existing database in one
+command (leaves the `camoserver-db-1` container untouched):
+
+```sh
+docker rm -f camoserver-server-1 2>/dev/null; docker compose up -d --build --no-deps server
+```
+
+The compose project is fixed as `camoserver` so the container, network and
+volume names stay stable across checkouts. The server listens on `:3323`
+inside the container and Compose publishes host port `3323` (`3323:3323`) for
+a local reverse proxy such as Caddy. The development API is unauthenticated;
+anyone who reaches it can control the server, so restrict the port with a
+firewall or change the mapping to `127.0.0.1:3323:3323` when Caddy runs on the
+same host.
 
 ```sh
 curl http://127.0.0.1:3323/healthz

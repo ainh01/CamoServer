@@ -1,6 +1,9 @@
+name: camoserver
+
 services:
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: camoucat
       POSTGRES_PASSWORD: camoucat
@@ -14,8 +17,9 @@ services:
       retries: 30
   server:
     build: .
+    restart: unless-stopped
     ports:
-      - "127.0.0.1:3323:3323"
+      - "3323:3323"
     volumes:
       - artifact-data:/artifacts
     depends_on:
