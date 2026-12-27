@@ -337,22 +337,22 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 			if cookieHash(resultCookie) == originalHash {
 				return fmt.Errorf("finish_acc success requires a rotated cookie")
 			}
+			expectedUID := cookieUID(originalCookie)
+			if expectedUID == "" {
+				return fmt.Errorf("finish_acc job cookie has no uid to verify")
+			}
+			verifiedUID, _ := result["verified_uid"].(string)
+			if verifiedUID == "" {
+				return fmt.Errorf("finish_acc success must include verified_uid")
+			}
+			if verifiedUID != expectedUID {
+				return fmt.Errorf("verified_uid does not match the job cookie")
+			}
+			if rotatedUID := cookieUID(resultCookie); rotatedUID != "" && rotatedUID != expectedUID {
+				return fmt.Errorf("rotated cookie belongs to another account")
+			}
 		} else if cookieHash(resultCookie) != originalHash {
 			return fmt.Errorf("a successful result must use the job cookie")
-		}
-		expectedUID := cookieUID(originalCookie)
-		if expectedUID == "" {
-			return fmt.Errorf("job cookie has no uid to verify")
-		}
-		verifiedUID, _ := result["verified_uid"].(string)
-		if verifiedUID == "" {
-			return fmt.Errorf("a successful result must include verified_uid")
-		}
-		if verifiedUID != expectedUID {
-			return fmt.Errorf("verified_uid does not match the job cookie")
-		}
-		if rotatedUID := cookieUID(resultCookie); rotatedUID != "" && rotatedUID != expectedUID {
-			return fmt.Errorf("rotated cookie belongs to another account")
 		}
 		for key, value := range updates {
 			account[key] = value

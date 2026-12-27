@@ -345,7 +345,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	}
 }
 
-func TestPhase3RejectsUnverifiedSuccess(t *testing.T) {
+func TestPhase3NormalCursorSuccess(t *testing.T) {
 	env := newPhase3(t)
 	cookie := p3Cookie("444444444", "alice")
 	if code, body := p3Create(t, env, "alice:secret:"+cookie, 1); code != http.StatusCreated {
@@ -355,29 +355,22 @@ func TestPhase3RejectsUnverifiedSuccess(t *testing.T) {
 	msg := p3Ready(t, conn)
 	p3Work(t, msg)
 
-	// The pre-verification runner sent the job cookie without proving that the
-	// account logged in; that must not finalize the job.
-	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "taikhoan", "password": "matkhau", "roblox_cookie": cookie}); reply.Type != "error" {
-		t.Fatalf("success without verified_uid was accepted: %#v", reply)
-	}
-	wrongCookie := p3Cookie("555555555", "bob")
-	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": wrongCookie, "verified_uid": "444444444"}); reply.Type != "error" {
+	// A normal job succeeds on cursor passage. It must still use the job
+	// cookie, but does not need verified_uid or a login proof.
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": p3Cookie("555555555", "bob")}); reply.Type != "error" {
 		t.Fatalf("success with a different cookie was accepted: %#v", reply)
 	}
-	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": cookie, "verified_uid": "555555555"}); reply.Type != "error" {
-		t.Fatalf("success with another account's uid was accepted: %#v", reply)
-	}
-	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "verified_uid": "444444444"}); reply.Type != "error" {
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "secret"}); reply.Type != "error" {
 		t.Fatalf("success without roblox_cookie was accepted: %#v", reply)
 	}
 	if job := p3Job(t, env, msg.JobID.String()); job["state"] == "succeeded" {
 		t.Fatalf("rejected results finalized the job: %#v", job)
 	}
-	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": cookie, "verified_uid": "444444444"}); ack.Type != "job.ack_result" {
-		t.Fatalf("verified success was rejected: %#v", ack)
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "taikhoan", "password": "matkhau", "roblox_cookie": cookie}); ack.Type != "job.ack_result" {
+		t.Fatalf("cursor-passage success was rejected: %#v", ack)
 	}
 	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
-		t.Fatalf("verified job: %#v", job)
+		t.Fatalf("normal job: %#v", job)
 	}
 
 	if code, body := p3Create(t, env, "plain:pass:plain_cookie", 1); code != http.StatusCreated {
@@ -385,8 +378,55 @@ func TestPhase3RejectsUnverifiedSuccess(t *testing.T) {
 	}
 	msg = p3Ready(t, conn)
 	p3Work(t, msg)
-	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": "plain_cookie", "verified_uid": "444444444"}); reply.Type != "error" {
-		t.Fatalf("success for a cookie without an embedded uid was accepted: %#v", reply)
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "plain", "password": "pass", "roblox_cookie": "plain_cookie"}); ack.Type != "job.ack_result" {
+		t.Fatalf("normal success for a plain cookie was rejected: %#v", ack)
+	}
+}
+
+func TestPhase3FinishAccRejectsUnverifiedSuccess(t *testing.T) {
+	env := newPhase3(t)
+	cookie := p3Cookie("444444444", "alice")
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "alice:secret:" + cookie, "max_attempts": 1, "finish_acc": true,
+	}); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	conn, _ := p3DialCapabilities(t, env.phaseURL, "/api/v3/ws", "finish-machine", 1, []string{"phase3", "finish_acc"})
+	msg := p3Ready(t, conn)
+	p3Work(t, msg)
+
+	rotatedOther := p3Cookie("555555555", "bob")
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "newpass", "roblox_cookie": "rotated_cookie"}); reply.Type != "error" {
+		t.Fatalf("finish_acc success without verified_uid was accepted: %#v", reply)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "newpass", "roblox_cookie": "rotated_cookie", "verified_uid": "555555555"}); reply.Type != "error" {
+		t.Fatalf("finish_acc success with another account's uid was accepted: %#v", reply)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "newpass", "roblox_cookie": rotatedOther, "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("finish_acc success with another account's rotated cookie was accepted: %#v", reply)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "newpass", "roblox_cookie": cookie, "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("finish_acc success with unchanged cookie was accepted: %#v", reply)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] == "succeeded" {
+		t.Fatalf("rejected results finalized the job: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "alice", "password": "newpass", "roblox_cookie": "rotated_cookie", "verified_uid": "444444444"}); ack.Type != "job.ack_result" {
+		t.Fatalf("verified finish_acc success was rejected: %#v", ack)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
+		t.Fatalf("finish_acc job: %#v", job)
+	}
+
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "plain:pass:plain_cookie", "max_attempts": 1, "finish_acc": true,
+	}); code != http.StatusCreated {
+		t.Fatalf("create plain finish_acc: %d %s", code, body)
+	}
+	msg = p3Ready(t, conn)
+	p3Work(t, msg)
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "plain", "password": "newpass", "roblox_cookie": "rotated_plain", "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("finish_acc success for a cookie without an embedded uid was accepted: %#v", reply)
 	}
 	_ = p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "unverifiable"})
 }

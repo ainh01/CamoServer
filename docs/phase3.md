@@ -157,18 +157,21 @@ differences are the address and the tables behind them.
 | `runner.heartbeat`, with or without an attempt id | `runner.heartbeat_ack` |
 | `job.ack` | none |
 | `job.event`, `job.progress` | none; stored as job events |
-| `job.result` with `{outcome, username?, password?, roblox_cookie, verified_uid}` | `job.ack_result` |
+| `job.result` with `{outcome, username?, password?, roblox_cookie, verified_uid?}` | `job.ack_result` |
 
-A successful result must carry `roblox_cookie` and `verified_uid`. For an
-ordinary job `roblox_cookie` must hash to the job's original cookie; for a
-`finish_acc` job it must be a different, rotated cookie. `verified_uid` must
-equal the uid inside the job's original warning cookie; a job cookie without a
-uid cannot be reported successful. `CompleteAttempt` merges `username`,
-`password` and `roblox_cookie` (stored as `cookie`) into the job payload on
-success. The merged account must have a non-empty username, password and
-cookie; otherwise the attempt stays active and the runner can send a corrected
-result. A result for a finished job or a stale attempt is acknowledged and
-ignored. A canceled job's result is acknowledged and the job stays `canceled`.
+A successful result must carry `roblox_cookie`. For an ordinary job
+`roblox_cookie` must hash to the job's original cookie; cursor passage is the
+success contract, so `verified_uid` is not required. For a `finish_acc` job
+`roblox_cookie` must be a different, rotated cookie and `verified_uid` must
+equal the uid inside the job's original warning cookie; a finish-acc job
+cookie without a uid cannot be reported successful. A rotated cookie whose
+embedded uid belongs to another account is rejected. `CompleteAttempt` merges
+`username`, `password` and `roblox_cookie` (stored as `cookie`) into the job
+payload on success. The merged account must have a non-empty username,
+password and cookie; otherwise the attempt stays active and the runner can
+send a corrected result. A result for a finished job or a stale attempt is
+acknowledged and ignored. A canceled job's result is acknowledged and the job
+stays `canceled`.
 
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
