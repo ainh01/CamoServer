@@ -884,6 +884,20 @@ func (s *Store) ListJobs(ctx context.Context, state, query string, limit, offset
 	return out, rows.Err()
 }
 
+func (s *Store) CountJobs(ctx context.Context, state, query string) (int, error) {
+	var total int
+	err := s.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE ($1='' OR state=$1) AND ($2='' OR payload->>'username' ILIKE '%'||$2||'%' OR id::text LIKE $2||'%')`, state, query).Scan(&total)
+	return total, err
+}
+
+func (s *Store) CleanDoneJobs(ctx context.Context) (int, error) {
+	tag, err := s.DB.Exec(ctx, `DELETE FROM phase3.jobs WHERE state IN ('succeeded','failed','canceled')`)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
 func (s *Store) Summary(ctx context.Context) (map[string]int, error) {
 	rows, err := s.DB.Query(ctx, `SELECT state,count(*) FROM phase3.jobs GROUP BY state`)
 	if err != nil {
@@ -921,15 +935,17 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
 	if state == "queued" {
-		if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL WHERE id=$1`, id); err != nil {
+		// A queued account has not run yet: deleting the job and making the
+		// copied consistent row visible again avoids wasting it.
+		if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
 			return CancelTarget{}, err
 		}
 		if account != nil {
-			if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
 				return CancelTarget{}, err
 			}
 		}
-		return target, tx.Commit(ctx)
+		return CancelTarget{}, tx.Commit(ctx)
 	}
 	// An active attempt is canceled only after the runner confirms (or the
 	// reaper times it out): the slot stays held until then, and the job stays

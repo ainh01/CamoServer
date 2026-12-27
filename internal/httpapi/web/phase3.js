@@ -14,29 +14,54 @@
         paused: false,
         queueBusy: false,
         busy: false,
+        total: 0,
+        page: 0,
+        pageSize: 100,
+        consistent: null,
     };
 
     const p3Api = (path, options) => api(`/api/v3${path}`, options);
 
     function p3Summary() {
+        const queued = ["queued", "assigned", "running"].reduce(
+            (sum, key) => sum + (Number(p3.summary[key]) || 0),
+            0
+        );
         const order = [
-            ["queued", "Queued"],
-            ["assigned", "Assigned"],
-            ["running", "Running"],
-            ["succeeded", "Succeeded"],
-            ["failed", "Failed"],
-            ["canceled", "Canceled"],
+            ["Queue", queued],
+            ["Succeeded", Number(p3.summary.succeeded) || 0],
+            ["Failed", Number(p3.summary.failed) || 0],
         ];
         const box = $("p3-stats");
         box.replaceChildren();
-        for (const [key, label] of order) {
+        for (const [label, count] of order) {
             box.appendChild(
                 el("div", { class: "stat p3-stat" }, [
                     el("span", { class: "stat-label", text: label }),
-                    el("span", { class: "stat-value", text: String(p3.summary[key] || 0) }),
+                    el("span", { class: "stat-value", text: count.toLocaleString() }),
                 ])
             );
         }
+    }
+
+    function p3RenderConsistent() {
+        const count = p3.consistent;
+        $("p3-consistent").textContent =
+            count === null
+                ? "Phase 2 consistent accounts in storage: —"
+                : `Phase 2 consistent accounts in storage: ${Number(count).toLocaleString()}`;
+    }
+
+    function p3RenderPager() {
+        const total = Number(p3.total) || 0;
+        const pages = Math.max(1, Math.ceil(total / p3.pageSize));
+        const start = total ? p3.page * p3.pageSize + 1 : 0;
+        const end = Math.min(total, (p3.page + 1) * p3.pageSize);
+        $("p3-page-prev").disabled = p3.page <= 0;
+        $("p3-page-next").disabled = p3.page + 1 >= pages;
+        $("p3-page-info").textContent = total
+            ? `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()} · page ${p3.page + 1} of ${pages}`
+            : "0 jobs";
     }
 
     function p3RunnerName(id) {
@@ -237,6 +262,8 @@
 
     function p3Render() {
         p3Summary();
+        p3RenderConsistent();
+        p3RenderPager();
         p3RenderQueue();
         p3RenderRunnerOptions();
         p3RenderJobs();
@@ -285,19 +312,31 @@
         }
         p3.busy = true;
         try {
-            const params = new URLSearchParams({ limit: "500" });
+            const offset = p3.page * p3.pageSize;
+            const params = new URLSearchParams({
+                limit: String(p3.pageSize),
+                offset: String(offset),
+            });
             if (p3.state) params.set("state", p3.state);
             if (p3.query) params.set("q", p3.query);
-            const [summary, queue, runners, jobs] = await Promise.all([
+            const [summary, queue, runners, jobs, consistent] = await Promise.all([
                 p3Api("/summary"),
                 p3Api("/queue"),
                 p3Api("/runners"),
                 p3Api(`/jobs?${params}`),
+                api("/api/v1/roblox-accounts/summary"),
             ]);
             p3.summary = summary.data || {};
             p3.paused = Boolean(queue.data && queue.data.paused);
             p3.runners = runners.data.items || [];
             p3.jobs = jobs.data.items || [];
+            p3.total = Number(jobs.data.total ?? p3.jobs.length) || 0;
+            p3.consistent = Number(consistent.data && consistent.data.persistent) || 0;
+            if (p3.page > 0 && offset >= p3.total) {
+                p3.page = Math.max(0, Math.floor((Math.max(p3.total, 1) - 1) / p3.pageSize));
+                p3.again = true;
+                return;
+            }
             p3Render();
             if (p3.detailId) await p3LoadDetail();
         } catch (error) {
@@ -317,53 +356,10 @@
         msg.className = `inline-msg${tone ? " " + tone : ""}`;
     }
 
-    function p3SetErrors(errors) {
-        const box = $("p3-errors");
-        if (Array.isArray(errors) && errors.length) {
-            box.hidden = false;
-            box.textContent = errors.map((item) => `Line ${item.line}: ${item.message}`).join("\n");
-        } else {
-            box.hidden = true;
-            box.textContent = "";
-        }
-    }
-
-    async function p3Submit(event) {
-        event.preventDefault();
-        const text = $("p3-text").value;
-        p3SetErrors(null);
-        if (!text.trim()) {
-            p3SetMsg("Paste at least one username:password:cookie line first.", "bad");
-            return;
-        }
-        const maxAttempts = Number($("p3-max-attempts").value || 3);
-        const body = { text, max_attempts: maxAttempts, finish_acc: $("p3-finish-acc").checked };
-        const runnerId = $("p3-runner").value;
-        if (runnerId) body.runner_id = runnerId;
-        const rawLimit = $("p3-limit").value.trim();
-        if (rawLimit !== "") body.limit = Number(rawLimit);
-        p3SetMsg("Creating…", "");
-        try {
-            const { data } = await p3Api("/jobs", { method: "POST", body });
-            const parts = [`Created ${data.inserted || 0}`];
-            if (data.duplicates) parts.push(`${data.duplicates} duplicates`);
-            if (data.invalid) parts.push(`${data.invalid} invalid`);
-            if (data.ignored) parts.push(`${data.ignored} over limit`);
-            p3SetMsg(parts.join(" · ") + ".", "ok");
-            p3SetErrors(data.errors);
-            if (!Array.isArray(data.errors) || !data.errors.length) $("p3-text").value = "";
-            await p3Load();
-        } catch (error) {
-            p3SetMsg(error.message, "bad");
-        }
-    }
-
     async function p3Copy() {
         p3SetMsg("Copying…", "");
-        p3SetErrors(null);
         try {
-            const maxAttempts = Number($("p3-max-attempts").value || 3);
-            const body = { max_attempts: maxAttempts, finish_acc: $("p3-finish-acc").checked };
+            const body = { max_attempts: 3, finish_acc: $("p3-finish-acc").checked };
             const runnerId = $("p3-runner").value;
             if (runnerId) body.runner_id = runnerId;
             const rawLimit = $("p3-limit").value.trim();
@@ -436,6 +432,26 @@
         }
     }
 
+    async function p3Clean() {
+        if (!confirm("Delete all succeeded, failed and canceled Phase 3 jobs? This cannot be undone. Queued and active jobs are kept.")) return;
+        try {
+            const { data } = await p3Api("/jobs/clean-done", { method: "POST" });
+            if (p3.detailJob && ["succeeded", "failed", "canceled"].includes(p3.detailJob.state)) {
+                p3.detailRequest++;
+                p3.detailId = null;
+                p3.detailJob = null;
+                p3.detailEvents = [];
+                $("p3-detail").hidden = true;
+            }
+            p3.page = 0;
+            const cleaned = Number(data && data.cleaned) || 0;
+            toast(`Cleaned ${cleaned.toLocaleString()} done job${cleaned === 1 ? "" : "s"}.`);
+            await p3Load();
+        } catch (error) {
+            toast(error.message, true);
+        }
+    }
+
     async function p3Export() {
         try {
             const response = await fetch("/api/v3/jobs/export");
@@ -455,24 +471,30 @@
     }
 
     let searchTimer = null;
-    $("p3-form").addEventListener("submit", p3Submit);
     $("p3-copy").addEventListener("click", p3Copy);
     $("p3-pause").addEventListener("click", p3ToggleQueue);
     $("p3-export").addEventListener("click", p3Export);
+    $("p3-clean").addEventListener("click", p3Clean);
+    $("p3-page-prev").addEventListener("click", () => {
+        if (p3.page <= 0) return;
+        p3.page--;
+        p3Load();
+    });
+    $("p3-page-next").addEventListener("click", () => {
+        if ((p3.page + 1) * p3.pageSize >= p3.total) return;
+        p3.page++;
+        p3Load();
+    });
     $("p3-state").addEventListener("change", () => {
         p3.state = $("p3-state").value;
+        p3.page = 0;
         p3Load();
     });
     $("p3-search").addEventListener("input", () => {
         p3.query = $("p3-search").value.trim();
+        p3.page = 0;
         clearTimeout(searchTimer);
         searchTimer = setTimeout(p3Load, 200);
-    });
-    $("p3-file").addEventListener("change", async (event) => {
-        const file = event.target.files && event.target.files[0];
-        if (!file) return;
-        $("p3-text").value = await file.text();
-        $("p3-file").value = "";
     });
     document.querySelectorAll('.tab[data-page="phase3"], a[data-goto="phase3"]').forEach((node) => {
         node.addEventListener("click", () => p3Load());

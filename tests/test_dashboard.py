@@ -29,6 +29,8 @@ class Dashboard(unittest.TestCase):
         self.phase3_requests = []
         self.phase3_export = False
         self.phase3_paused = False
+        self.phase3_total = 2
+        self.phase3_clean_requests = 0
         self.phase3_queue_requests = []
         self.phase3_delayed_route = None
         self.phase3_delayed_id = ''
@@ -70,7 +72,7 @@ class Dashboard(unittest.TestCase):
                 route.fulfill(status=201, json={'inserted': 2, 'duplicates': 1, 'invalid': 0, 'errors': []})
             else:
                 self.phase3_requests.append(query)
-                route.fulfill(status=200, json={'items': [
+                route.fulfill(status=200, json={'total': self.phase3_total, 'items': [
                     {'id': '55555555-5555-5555-5555-555555555555', 'state': 'running',
                      'roblox_username': 'p3-user', 'runner_id': '44444444-4444-4444-4444-444444444444',
                      'attempt_number': 1, 'max_attempts': 3, 'error_message': '',
@@ -81,6 +83,10 @@ class Dashboard(unittest.TestCase):
                 ]})
         elif path == 'api/v3/jobs/copy-consistent':
             route.fulfill(status=201, json={'copied': 2})
+        elif path == 'api/v3/jobs/clean-done':
+            self.phase3_clean_requests += 1
+            self.phase3_total = 0
+            route.fulfill(status=200, json={'cleaned': 2})
         elif path == 'api/v3/jobs/export':
             self.phase3_export = True
             route.fulfill(status=200, content_type='text/plain', body='p3-user:p3-pass:p3-cookie\n')
@@ -226,11 +232,23 @@ class Dashboard(unittest.TestCase):
         page = self.page
         page.click('[data-page=phase3]')
         expect(page.locator('#page-phase3')).to_be_visible()
-        expect(page.locator('#p3-stats')).to_contain_text('Succeeded')
+        self.assertEqual(
+            page.locator('#p3-stats .stat-label').evaluate_all('nodes => nodes.map(n => n.textContent)'),
+            ['Queue', 'Succeeded', 'Failed'],
+        )
+        self.assertEqual(
+            page.locator('#p3-stats .stat-value').evaluate_all('nodes => nodes.map(n => n.textContent)'),
+            ['2', '2', '0'],
+        )
+        expect(page.locator('#p3-consistent')).to_contain_text('2')
         expect(page.locator('#p3-jobs-body')).to_contain_text('p3-user')
         expect(page.locator('#p3-jobs-body')).to_contain_text('1/3')
         expect(page.locator('#p3-jobs-body')).to_contain_text('p3-machine')
         expect(page.locator('#p3-runners-body')).to_contain_text('1 of 4')
+        self.assertEqual(page.locator('#p3-text').count(), 0)
+        self.assertEqual(page.locator('#p3-submit').count(), 0)
+        self.assertTrue(any(q.get('limit') == ['100'] and q.get('offset') == ['0'] for q in self.phase3_requests))
+        self.assertFalse(any(q.get('limit') == ['500'] for q in self.phase3_requests))
         with page.expect_request(
             lambda request: '/api/v3/jobs?' in request.url and 'state=failed' in request.url
         ):
@@ -240,24 +258,15 @@ class Dashboard(unittest.TestCase):
         expect(page.locator('#p3-detail')).to_contain_text('registered')
         page.fill('#p3-limit', '5')
         page.select_option('#p3-runner', '44444444-4444-4444-4444-444444444444')
-        page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
         with page.expect_request(
-            lambda request: request.url.endswith('/api/v3/jobs') and request.method == 'POST'
+            lambda request: request.url.endswith('/api/v3/jobs/copy-consistent') and request.method == 'POST'
         ) as request_info:
-            page.click('#p3-submit')
+            page.click('#p3-copy')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': False,
+            'max_attempts': 3, 'finish_acc': False,
             'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
-        expect(page.locator('#p3-msg')).to_contain_text('Created 2')
+        expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
         page.check('#p3-finish-acc')
-        page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
-        with page.expect_request(
-            lambda request: request.url.endswith('/api/v3/jobs') and request.method == 'POST'
-        ) as request_info:
-            page.click('#p3-submit')
-        self.assertEqual(json.loads(request_info.value.post_data), {
-            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': True,
-            'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         with page.expect_request(
             lambda request: request.url.endswith('/api/v3/jobs/copy-consistent') and request.method == 'POST'
         ) as request_info:
@@ -265,17 +274,40 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(json.loads(request_info.value.post_data), {
             'max_attempts': 3, 'finish_acc': True,
             'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
-        expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
         page.click('#p3-pause')
         expect(page.locator('#p3-pause')).to_have_text('Resume queue')
         page.click('#p3-pause')
         expect(page.locator('#p3-pause')).to_have_text('Pause queue')
         self.assertEqual(self.phase3_queue_requests, ['api/v3/queue/pause', 'api/v3/queue/resume'])
+        page.once('dialog', lambda dialog: dialog.accept())
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v3/jobs/clean-done') and request.method == 'POST'
+        ):
+            page.click('#p3-clean')
+        self.assertEqual(self.phase3_clean_requests, 1)
+        expect(page.locator('#toast')).to_contain_text('Cleaned 2')
         with page.expect_download() as download_info:
             page.click('#p3-export')
         self.assertEqual(download_info.value.suggested_filename, 'phase3-succeeded.txt')
         self.assertTrue(self.phase3_export)
         self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+
+    def test_phase3_pagination(self):
+        page = self.page
+        self.phase3_total = 250
+        page.click('[data-page=phase3]')
+        expect(page.locator('#p3-page-info')).to_contain_text('1–100 of 250')
+        expect(page.locator('#p3-page-prev')).to_be_disabled()
+        expect(page.locator('#p3-page-next')).to_be_enabled()
+        with page.expect_request(
+            lambda request: '/api/v3/jobs?' in request.url
+            and parse_qs(urlparse(request.url).query).get('offset') == ['100']
+        ):
+            page.click('#p3-page-next')
+        expect(page.locator('#p3-page-info')).to_contain_text('101–200 of 250')
+        expect(page.locator('#p3-page-prev')).to_be_enabled()
+        page.click('#p3-page-prev')
+        expect(page.locator('#p3-page-info')).to_contain_text('1–100 of 250')
 
     def test_phase3_detail_ignores_stale_response(self):
         page = self.page

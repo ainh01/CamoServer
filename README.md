@@ -130,12 +130,16 @@ everyday workflow without using the API directly:
   accounts.
 - **Runner Phase 3** is a separate app in the same server: its own tables in
   the `phase3` schema, its own `/api/v3` API and WebSocket, and its own tab. It
-  queues accounts for the client Phase 3 run on machines behind a VPN. Create
-  jobs from `username:password:cookie` lines (username and password may be
-  empty), copy the main app's consistent (`persistent`) accounts into Phase 3
-  jobs (copying removes them from consistent at once, success promotes them to
-  harvested, failure/cancel/delete leaves them hidden), filter jobs, cancel,
-  retry a failed job, delete a finished job and export the succeeded accounts
+  queues accounts for the client Phase 3 run on machines behind a VPN. The tab
+  shows Queue, Succeeded and Failed counts plus how many Phase 2 consistent
+  accounts are in storage. Pick how many accounts to copy, an optional runner
+  and **Finish acc**, then **Copy consistent accounts**. Copying removes them
+  from consistent at once, success promotes them to harvested, and canceling a
+  queued job deletes it and returns its account to consistent; failure,
+  active cancel or delete leaves the copied account hidden. The jobs list
+  shows 100 per page, filters by state and text, paginates, cancels, retries a
+  failed job, deletes a finished job, has **Clean done jobs** for all
+  succeeded, failed and canceled history, and exports the succeeded accounts
   in the `accounts.txt` format. The
   **Finish acc** checkbox (off by default) makes the admin runner verify the
   client login, run its local cookie bypass, change the password and fetch the

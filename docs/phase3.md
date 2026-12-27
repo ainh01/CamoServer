@@ -12,8 +12,9 @@ app inside the server binary: its own schema, its own API and WebSocket
 endpoint, its own tab. The main app does not know it exists. The only writes to
 the main tables are the account lifecycle of a copied consistent account:
 copying archives the source row, a successful job turns it into a harvested
-account, and a failed/canceled/deleted job leaves it archived. No main-app job
-rows are created or changed.
+account, canceling a queued job deletes it and restores the consistent row,
+and a failed, active-canceled or deleted job leaves it archived. No main-app
+job rows are created or changed.
 
 The server knows nothing about IP addresses. The machine rotates its VPN by
 itself after a number of successes configured on that machine; the server
@@ -38,31 +39,37 @@ neither counts nor gates anything per IP.
 
 One more button in the tab bar, one page, one script file. The page has:
 
-- **Create a job:** up to 100,000 `username:password:cookie` lines per request
-  (username and password may be empty), the number of retries (default 3) and an
-  optional runner. An import box accepts a file or pasted lines and creates
-  one job per line. The **Finish acc** checkbox defaults off; when on, the
-  job carries `finish_acc: true` so the runner runs its local cookie bypass
-  after the worker checks the account and reports success only if that bypass
-  succeeds (with the new cookie). **Copy consistent accounts** uses the same
-  checkbox.
+- **Summary:** Queue (queued, assigned and running), Succeeded and Failed.
+  The create card also shows how many Phase 2 consistent accounts are in
+  storage.
+- **Create a job:** pick the number of accounts, an optional runner and the
+  **Finish acc** checkbox (off by default). **Copy consistent accounts** sends
+  the copy request with retries fixed at 3; when Finish acc is on, the job
+  carries `finish_acc: true` so the runner runs its local cookie bypass after
+  the worker checks the account and reports success only if that bypass
+  succeeds (with the new cookie). The HTTP endpoint still accepts bulk
+  `username:password:cookie` lines (up to 100,000 per request) for scripts.
 - **Copy consistent accounts from main:** reads `roblox_accounts` rows with
   state `persistent` (the main app's "consistent" accounts: Phase 1 and
   Phase 2 finished, a cookie, no Phase 3 yet), creates one job per account not
   copied yet and archives the source row in the same transaction, so the
   account disappears from consistent immediately and cannot be copied or run
   twice. A successful job turns that row into `harvested` with the new
-  username, password and cookie; a failed, canceled or deleted job leaves it
-  archived and never returns it to consistent. Startup migration
-  `010_phase3_consume.sql` heals rows copied by older servers (succeeded jobs
-  become harvested, the rest archived).
-- **All jobs:** username, state, runner, attempt, error, created, finished.
-  Filters by state and text. Actions: **Cancel** for a queued or active job,
-  **Retry** for a failed or canceled job, **Delete** for a job that is not
-  running. A queued job is canceled immediately. An active job is marked
+  username, password and cookie. Canceling a queued job deletes the job and
+  makes the copied row consistent again so the account is not wasted. A
+  failed, active-canceled or deleted job leaves it archived and never returns
+  it to consistent. Startup migration `010_phase3_consume.sql` heals rows
+  copied by older servers (succeeded jobs become harvested, the rest archived).
+- **All jobs:** username, state, runner, attempt, error, created, finished,
+  100 per page with Previous/Next. Filters by state and text. Actions:
+  **Cancel** for a queued or active job, **Retry** for a failed job, **Delete**
+  for a job that is not running. A queued job is canceled and deleted
+  immediately, restoring any copied account. An active job is marked
   `cancel_requested` and finalized only after the runner confirms or the
   reaper times it out; its slot stays held until then. A late success that
   arrives while the job is still requeued is applied instead of discarded.
+  **Clean done jobs** deletes all succeeded, failed and canceled jobs; queued
+  and active jobs are kept.
 - **Job detail:** state, runner, attempt, finish-acc flag, error and the events
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
@@ -197,8 +204,9 @@ send a corrected result. A result for a finished job or an attempt superseded by
 rejected with an explicit `attempt_not_active` error, never acknowledged. A
 late success whose job is queued again (lease expired, disconnect, reconnect)
 is validated by `job_id` and accepted; a late failure/cancel for a requeued
-job is acknowledged without changing it. A canceled job's result is
-acknowledged and the job stays `canceled`.
+job is acknowledged without changing it. A result for an active-canceled job
+is acknowledged and the job stays `canceled`; a queued-canceled job was
+deleted, so its late result returns `attempt_not_active`.
 
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
@@ -229,9 +237,11 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `GET /api/v3/queue` | Queue assignment state: `{paused}` |
 | `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
 | `POST /api/v3/queue/resume` | Resume assignment |
+| `GET /api/v3/jobs` | Paginated jobs with `items` and `total`; `limit`, `offset`, `state`, `q` |
+| `POST /api/v3/jobs/clean-done` | Delete succeeded, failed and canceled jobs (queued and active kept); returns `{cleaned}` |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
-| `POST /api/v3/jobs/{id}/cancel` | Cancel |
+| `POST /api/v3/jobs/{id}/cancel` | Cancel; a queued job is deleted and its copied account restored to consistent, an active job waits for the runner |
 | `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt |
 | `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
 | `GET /api/v3/jobs/export` | The succeeded jobs as `username:password:cookie` lines |

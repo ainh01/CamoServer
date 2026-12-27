@@ -541,16 +541,13 @@
         </div>
         <div class="stats p3-stats" id="p3-stats"></div>
 
-        <form class="card" id="p3-form" autocomplete="off">
+        <div class="card" id="p3-form">
             <h2>Create jobs</h2>
+            <p class="hint" id="p3-consistent">Phase 2 consistent accounts in storage: —</p>
             <div class="form-grid">
                 <label class="field narrow">
                     <span>Number of accounts</span>
-                    <input id="p3-limit" type="number" min="0" max="100000" step="1" value="10" inputmode="numeric" title="How many accounts to create or copy; 0 means all">
-                </label>
-                <label class="field narrow">
-                    <span>Retries per account</span>
-                    <input id="p3-max-attempts" type="number" min="1" max="100" step="1" value="3" inputmode="numeric">
+                    <input id="p3-limit" type="number" min="0" max="100000" step="1" value="10" inputmode="numeric" title="How many accounts to copy; 0 means all">
                 </label>
                 <label class="field narrow">
                     <span>Runner</span>
@@ -558,43 +555,31 @@
                         <option value="">Automatic (any runner)</option>
                     </select>
                 </label>
-                <label class="field narrow">
-                    <span>Import file</span>
-                    <input id="p3-file" type="file" accept=".txt,text/plain">
-                </label>
             </div>
             <label class="check p3-finish-acc">
                 <input type="checkbox" id="p3-finish-acc">
                 Finish acc — run the local cookie bypass after the worker checks the account
             </label>
-            <label class="field wide">
-                <span>Accounts (username:password:cookie, one per line)</span>
-                <textarea id="p3-text" rows="5" spellcheck="false" placeholder="username:password:cookie"></textarea>
-            </label>
             <div class="form-actions">
-                <button class="btn primary" type="submit" id="p3-submit">Create jobs</button>
-                <button class="btn secondary" type="button" id="p3-copy">Copy consistent accounts</button>
+                <button class="btn primary" type="button" id="p3-copy">Copy consistent accounts</button>
                 <span class="inline-msg" role="status" id="p3-msg"></span>
             </div>
-            <pre class="import-errors" id="p3-errors" hidden></pre>
-        </form>
+        </div>
 
         <div class="card" id="p3-detail" hidden></div>
 
         <div class="card">
             <div class="card-head">
                 <h2>All jobs</h2>
-                <div class="page-actions">
+                <div class="filters">
                     <select id="p3-state" aria-label="Filter by state">
                         <option value="">All states</option>
                         <option value="queued">Queued</option>
-                        <option value="assigned">Assigned</option>
-                        <option value="running">Running</option>
                         <option value="succeeded">Succeeded</option>
                         <option value="failed">Failed</option>
-                        <option value="canceled">Canceled</option>
                     </select>
                     <input class="search" id="p3-search" type="search" placeholder="Search username or job ID" aria-label="Search jobs">
+                    <button class="btn secondary" type="button" id="p3-clean">Clean done jobs</button>
                 </div>
             </div>
             <div class="table-wrap">
@@ -613,6 +598,11 @@
                     </thead>
                     <tbody id="p3-jobs-body"></tbody>
                 </table>
+            </div>
+            <div class="form-actions p3-pager">
+                <button class="btn secondary" type="button" id="p3-page-prev">Previous</button>
+                <button class="btn secondary" type="button" id="p3-page-next">Next</button>
+                <span class="inline-msg" role="status" id="p3-page-info"></span>
             </div>
         </div>
 

@@ -628,14 +628,12 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/cancel", nil); code != http.StatusNoContent {
 		t.Fatalf("cancel retried queued: %d %s", code, body)
 	}
-	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
-		t.Fatalf("queued cancel: %#v", job)
+	// Canceling a queued job deletes it and frees its account.
+	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+jobID, nil); code != http.StatusNotFound {
+		t.Fatalf("queued cancel should delete the job: %d", code)
 	}
-	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "u", "password": "p"}); ack.Type != "job.ack_result" {
-		t.Fatalf("late result after cancel: %#v", ack)
-	}
-	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
-		t.Fatalf("late result changed a canceled job: %#v", job)
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "u", "password": "p"}); reply.Type != "error" {
+		t.Fatalf("late result after queued cancel: %#v", reply)
 	}
 
 	if code, body := p3Create(t, env, "u:p:cookie_two\nu:p:cookie_three", 3); code != http.StatusCreated {
@@ -649,14 +647,8 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+second+"/cancel", nil); code != http.StatusNoContent {
 		t.Fatalf("cancel queued: %d %s", code, body)
 	}
-	if job = p3Job(t, env, second); job["state"] != "canceled" {
-		t.Fatalf("queued cancel state: %#v", job)
-	}
-	if code, body := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+second, nil); code != http.StatusNoContent {
-		t.Fatalf("delete canceled: %d %s", code, body)
-	}
 	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+second, nil); code != http.StatusNotFound {
-		t.Fatalf("deleted job should 404: %d", code)
+		t.Fatalf("canceled queued job should be deleted: %d", code)
 	}
 	if code, _ := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+uuid.NewString(), nil); code != http.StatusNotFound {
 		t.Fatalf("delete unknown should 404: %d", code)
@@ -673,6 +665,67 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	}
 	if code, _ := p3Request(t, "DELETE", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String(), nil); code != http.StatusConflict {
 		t.Fatalf("deleting a running job should conflict: %d", code)
+	}
+}
+
+func TestPhase3QueuedCancelRestoresConsistent(t *testing.T) {
+	env := newPhase3(t)
+	cookie := p3Cookie("121212121", "restore")
+	accountID := uuid.New()
+	if _, err := env.store.DB.Exec(context.Background(), `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,'restore_user',$2,'persistent')`, accountID, cookie); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1}); code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
+		t.Fatalf("copy-consistent: %d %s", code, body)
+	}
+	queued := p3Queued(t, env)
+	if len(queued) != 1 {
+		t.Fatalf("expected one copied job: %#v", queued)
+	}
+	jobID := queued[0]["id"].(string)
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/cancel", nil); code != http.StatusNoContent {
+		t.Fatalf("cancel queued copied job: %d %s", code, body)
+	}
+	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+jobID, nil); code != http.StatusNotFound {
+		t.Fatalf("canceled queued job should be deleted: %d", code)
+	}
+	var state string
+	var deletedAt *time.Time
+	if err := env.store.DB.QueryRow(context.Background(), `SELECT state,deleted_at FROM roblox_accounts WHERE id=$1`, accountID).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "persistent" || deletedAt != nil {
+		t.Fatalf("queued cancel should restore the consistent account: state=%s deleted_at=%v", state, deletedAt)
+	}
+	if code, body := p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":1`) {
+		t.Fatalf("restored account is not consistent: %d %s", code, body)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1}); code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
+		t.Fatalf("restored account should be copied again: %d %s", code, body)
+	}
+	if queued = p3Queued(t, env); len(queued) != 1 || queued[0]["id"].(string) == jobID {
+		t.Fatalf("expected a fresh job for the restored account: %#v", queued)
+	}
+}
+
+func TestPhase3CleanDoneAndListTotal(t *testing.T) {
+	env := newPhase3(t)
+	if code, body := p3Create(t, env, "a:p:cookie_one\nb:p:cookie_two\nc:p:cookie_three\nd:p:cookie_four", 3); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	if _, err := env.store.DB.Exec(context.Background(), `UPDATE phase3.jobs SET state=CASE payload->>'cookie' WHEN 'cookie_one' THEN 'succeeded' WHEN 'cookie_two' THEN 'failed' WHEN 'cookie_three' THEN 'canceled' ELSE 'queued' END WHERE payload->>'cookie' IN ('cookie_one','cookie_two','cookie_three','cookie_four')`); err != nil {
+		t.Fatal(err)
+	}
+	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs?limit=1&offset=1", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"total":4`) {
+		t.Fatalf("list jobs should report total: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/clean-done", nil); code != http.StatusOK || !strings.Contains(body, `"cleaned":3`) {
+		t.Fatalf("clean done jobs: %d %s", code, body)
+	}
+	queued := p3Queued(t, env)
+	if len(queued) != 1 || queued[0]["roblox_username"] != "d" {
+		t.Fatalf("clean done jobs should keep queued work: %#v", queued)
 	}
 }
 
@@ -894,7 +947,7 @@ func TestPhase3ReplacedConnectionReleasesSlots(t *testing.T) {
 		return conn
 	}
 	first := open()
-	sendEnvelope(t, first, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": "machine", "os": "windows", "app_version": "dev", "slot_limit": 1, "capabilities": []string{}})},)
+	sendEnvelope(t, first, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": "machine", "os": "windows", "app_version": "dev", "slot_limit": 1, "capabilities": []string{}})})
 	if welcome := readEnvelope(t, first); welcome.Type != "runner.welcome" {
 		t.Fatalf("welcome: %#v", welcome)
 	}

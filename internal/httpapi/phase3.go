@@ -24,6 +24,7 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("GET /api/v3/jobs/export", a.exportJobs)
 	mux.HandleFunc("POST /api/v3/jobs", a.createJobs)
 	mux.HandleFunc("POST /api/v3/jobs/copy-consistent", a.copyConsistent)
+	mux.HandleFunc("POST /api/v3/jobs/clean-done", a.cleanDoneJobs)
 	mux.HandleFunc("GET /api/v3/jobs/{id}", a.getJob)
 	mux.HandleFunc("GET /api/v3/jobs/{id}/events", a.jobEvents)
 	mux.HandleFunc("POST /api/v3/jobs/{id}/cancel", a.cancelJob)
@@ -113,7 +114,13 @@ func (a *phase3API) listRunners(w http.ResponseWriter, r *http.Request) {
 
 func (a *phase3API) listJobs(w http.ResponseWriter, r *http.Request) {
 	limit, offset := paging(r)
-	items, err := a.store.ListJobs(r.Context(), r.URL.Query().Get("state"), r.URL.Query().Get("q"), limit, offset)
+	state, query := r.URL.Query().Get("state"), r.URL.Query().Get("q")
+	items, err := a.store.ListJobs(r.Context(), state, query, limit, offset)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	total, err := a.store.CountJobs(r.Context(), state, query)
 	if err != nil {
 		storeError(w, err)
 		return
@@ -121,7 +128,7 @@ func (a *phase3API) listJobs(w http.ResponseWriter, r *http.Request) {
 	for i := range items {
 		items[i] = publicPhase3Job(items[i])
 	}
-	writeJSON(w, 200, map[string]any{"items": items})
+	writeJSON(w, 200, map[string]any{"items": items, "total": total})
 }
 
 // publicPhase3Job hides the secrets of the account, as the main app does.
@@ -180,6 +187,15 @@ func (a *phase3API) copyConsistent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 201, map[string]any{"copied": copied})
+}
+
+func (a *phase3API) cleanDoneJobs(w http.ResponseWriter, r *http.Request) {
+	cleaned, err := a.store.CleanDoneJobs(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"cleaned": cleaned})
 }
 
 func (a *phase3API) exportJobs(w http.ResponseWriter, r *http.Request) {
