@@ -28,6 +28,8 @@ class Dashboard(unittest.TestCase):
         self.google_requests = []
         self.phase3_requests = []
         self.phase3_export = False
+        self.phase3_paused = False
+        self.phase3_queue_requests = []
         self.phase3_delayed_route = None
         self.phase3_delayed_id = ''
         self.download_links = [
@@ -51,6 +53,12 @@ class Dashboard(unittest.TestCase):
             route.fulfill(path=WEB / (path or 'index.html'))
         elif path == 'api/v3/summary':
             route.fulfill(status=200, json={'queued': 1, 'assigned': 0, 'running': 1, 'succeeded': 2, 'failed': 0, 'canceled': 0})
+        elif path == 'api/v3/queue':
+            route.fulfill(status=200, json={'paused': self.phase3_paused})
+        elif path in ('api/v3/queue/pause', 'api/v3/queue/resume'):
+            self.phase3_queue_requests.append(path)
+            self.phase3_paused = path.endswith('/pause')
+            route.fulfill(status=200, json={'paused': self.phase3_paused})
         elif path == 'api/v3/runners':
             route.fulfill(status=200, json={'items': [
                 {'id': '44444444-4444-4444-4444-444444444444', 'name': 'p3-machine', 'connected': True,
@@ -230,13 +238,16 @@ class Dashboard(unittest.TestCase):
         expect(page.locator('#p3-jobs-body')).to_contain_text('p3-user')
         page.click('#p3-jobs-body button:has-text("Details")')
         expect(page.locator('#p3-detail')).to_contain_text('registered')
+        page.fill('#p3-limit', '5')
+        page.select_option('#p3-runner', '44444444-4444-4444-4444-444444444444')
         page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
         with page.expect_request(
             lambda request: request.url.endswith('/api/v3/jobs') and request.method == 'POST'
         ) as request_info:
             page.click('#p3-submit')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': False})
+            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': False,
+            'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         expect(page.locator('#p3-msg')).to_contain_text('Created 2')
         page.check('#p3-finish-acc')
         page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
@@ -245,13 +256,21 @@ class Dashboard(unittest.TestCase):
         ) as request_info:
             page.click('#p3-submit')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': True})
+            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': True,
+            'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         with page.expect_request(
             lambda request: request.url.endswith('/api/v3/jobs/copy-consistent') and request.method == 'POST'
         ) as request_info:
             page.click('#p3-copy')
-        self.assertEqual(json.loads(request_info.value.post_data), {'finish_acc': True})
+        self.assertEqual(json.loads(request_info.value.post_data), {
+            'max_attempts': 3, 'finish_acc': True,
+            'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
+        page.click('#p3-pause')
+        expect(page.locator('#p3-pause')).to_have_text('Resume queue')
+        page.click('#p3-pause')
+        expect(page.locator('#p3-pause')).to_have_text('Pause queue')
+        self.assertEqual(self.phase3_queue_requests, ['api/v3/queue/pause', 'api/v3/queue/resume'])
         with page.expect_download() as download_info:
             page.click('#p3-export')
         self.assertEqual(download_info.value.suggested_filename, 'phase3-succeeded.txt')

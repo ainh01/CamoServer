@@ -16,6 +16,9 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v3/ws", a.websocket.ServeHTTP)
 	mux.HandleFunc("GET /api/v3/summary", a.summary)
+	mux.HandleFunc("GET /api/v3/queue", a.queueState)
+	mux.HandleFunc("POST /api/v3/queue/pause", a.pauseQueue)
+	mux.HandleFunc("POST /api/v3/queue/resume", a.resumeQueue)
 	mux.HandleFunc("GET /api/v3/runners", a.listRunners)
 	mux.HandleFunc("GET /api/v3/jobs", a.listJobs)
 	mux.HandleFunc("GET /api/v3/jobs/export", a.exportJobs)
@@ -42,6 +45,7 @@ type phase3JobInput struct {
 	MaxAttempts *int       `json:"max_attempts"`
 	RunnerID    *uuid.UUID `json:"runner_id"`
 	FinishAcc   bool       `json:"finish_acc"`
+	Limit       *int       `json:"limit"`
 }
 
 func (a *phase3API) maxAttempts(in phase3JobInput) (int, bool) {
@@ -52,6 +56,41 @@ func (a *phase3API) maxAttempts(in phase3JobInput) (int, bool) {
 		return 0, false
 	}
 	return *in.MaxAttempts, true
+}
+
+func (a *phase3API) importLimit(in phase3JobInput) (int, bool) {
+	if in.Limit == nil {
+		return 0, true
+	}
+	if *in.Limit < 0 || *in.Limit > phase3.MaxImportAccounts {
+		return 0, false
+	}
+	return *in.Limit, true
+}
+
+func (a *phase3API) queueState(w http.ResponseWriter, r *http.Request) {
+	paused, err := a.store.QueuePaused(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"paused": paused})
+}
+
+func (a *phase3API) setQueuePaused(w http.ResponseWriter, r *http.Request, paused bool) {
+	if err := a.store.SetQueuePaused(r.Context(), paused); err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"paused": paused})
+}
+
+func (a *phase3API) pauseQueue(w http.ResponseWriter, r *http.Request) {
+	a.setQueuePaused(w, r, true)
+}
+
+func (a *phase3API) resumeQueue(w http.ResponseWriter, r *http.Request) {
+	a.setQueuePaused(w, r, false)
 }
 
 func (a *phase3API) summary(w http.ResponseWriter, r *http.Request) {
@@ -101,16 +140,21 @@ func (a *phase3API) createJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 100")
 		return
 	}
+	limit, ok := a.importLimit(in)
+	if !ok {
+		writeError(w, 400, "invalid_limit", "limit must be between 0 and 100000")
+		return
+	}
 	if _, ok := textLines(in.Text, phase3.MaxImportAccounts); !ok {
 		writeError(w, http.StatusRequestEntityTooLarge, "import_too_large", "at most 100000 account rows per request")
 		return
 	}
-	result, err := a.store.InsertAccounts(r.Context(), in.Text, maxAttempts, in.RunnerID, in.FinishAcc)
+	result, err := a.store.InsertAccounts(r.Context(), in.Text, maxAttempts, in.RunnerID, in.FinishAcc, limit)
 	if err != nil {
 		storeError(w, err)
 		return
 	}
-	writeJSON(w, 201, map[string]any{"inserted": result.Inserted, "duplicates": result.Duplicates, "invalid": result.Invalid, "errors": result.Errors})
+	writeJSON(w, 201, map[string]any{"inserted": result.Inserted, "duplicates": result.Duplicates, "invalid": result.Invalid, "ignored": result.Ignored, "errors": result.Errors})
 }
 
 func (a *phase3API) copyConsistent(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +169,12 @@ func (a *phase3API) copyConsistent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 100")
 		return
 	}
-	copied, err := a.store.CopyConsistent(r.Context(), maxAttempts, in.FinishAcc)
+	limit, ok := a.importLimit(in)
+	if !ok {
+		writeError(w, 400, "invalid_limit", "limit must be between 0 and 100000")
+		return
+	}
+	copied, err := a.store.CopyConsistent(r.Context(), maxAttempts, in.RunnerID, in.FinishAcc, limit)
 	if err != nil {
 		storeError(w, err)
 		return

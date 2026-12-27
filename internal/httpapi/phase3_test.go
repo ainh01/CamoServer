@@ -237,11 +237,15 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	}
 	var state string
 	var phase3JobID *uuid.UUID
-	if err := env.store.DB.QueryRow(ctx, `SELECT state,phase3_job_id FROM roblox_accounts WHERE cookie=$1`, consistentCookie).Scan(&state, &phase3JobID); err != nil {
+	var deletedAt *time.Time
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,phase3_job_id,deleted_at FROM roblox_accounts WHERE cookie=$1`, consistentCookie).Scan(&state, &phase3JobID, &deletedAt); err != nil {
 		t.Fatal(err)
 	}
-	if state != "persistent" || phase3JobID != nil {
-		t.Fatalf("main inventory changed: state=%s phase3_job_id=%v", state, phase3JobID)
+	if state != "persistent" || phase3JobID != nil || deletedAt == nil {
+		t.Fatalf("copied account should be archived and hidden from consistent: state=%s phase3_job_id=%v deleted_at=%v", state, phase3JobID, deletedAt)
+	}
+	if code, body = p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":0`) {
+		t.Fatalf("copied account still counted as consistent: %d %s", code, body)
 	}
 
 	code, body = p3Create(t, env, "user1:pass1:cookie_active\nuser2:pass2:cookie_two\ndup:pass:cookie_active\ngarbage\na:b\nuser3:pass3:cookie_three\r\n", 2)
@@ -314,6 +318,16 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if finished["state"] != "succeeded" || finished["roblox_username"] != "new_user" {
 		t.Fatalf("job not succeeded with username: %#v", finished)
 	}
+	var harvestedUser, harvestedPass, harvestedCookie, harvestText string
+	if err := env.store.DB.QueryRow(ctx, `SELECT username,password,cookie,harvest_text FROM roblox_accounts WHERE id=$1 AND state='harvested' AND deleted_at IS NULL`, job["roblox_account_id"]).Scan(&harvestedUser, &harvestedPass, &harvestedCookie, &harvestText); err != nil {
+		t.Fatalf("successful copied job did not turn the account into harvested: %v", err)
+	}
+	if harvestedUser != "new_user" || harvestedPass != "new_pass" || harvestedCookie != "rotated_cookie" || harvestText != "new_user:new_pass:rotated_cookie" {
+		t.Fatalf("harvested account has wrong data: %q %q %q %q", harvestedUser, harvestedPass, harvestedCookie, harvestText)
+	}
+	if code, body = p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":0`) || !strings.Contains(body, `"harvested":2`) {
+		t.Fatalf("harvested account not counted: %d %s", code, body)
+	}
 	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/events", nil)
 	if code != http.StatusOK || !strings.Contains(body, "account registered") || !strings.Contains(body, `"phase":"phase3"`) {
 		t.Fatalf("events: %d %s", code, body)
@@ -342,6 +356,75 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	}
 	if code, _ = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/retry", nil); code != http.StatusConflict {
 		t.Fatalf("retrying a succeeded job should conflict: %d", code)
+	}
+}
+
+func TestPhase3CopyConsistentHealsLegacyAndKeepsFailedArchived(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	legacySucceeded := uuid.New()
+	legacyFailed := uuid.New()
+	fresh := uuid.New()
+	for _, row := range []struct {
+		id     uuid.UUID
+		cookie string
+	}{{legacySucceeded, "legacy_success_cookie"}, {legacyFailed, "legacy_failed_cookie"}, {fresh, "fresh_failure_cookie"}} {
+		if _, err := env.store.DB.Exec(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,NULL,$2,'persistent')`, row.id, row.cookie); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,state,payload,cookie_hash,max_attempts)
+		VALUES($1,$2,'succeeded',jsonb_build_object('username','legacy','password','legacypass','cookie','rotated_legacy'),encode(sha256(convert_to('legacy_success_cookie','UTF8')),'hex'),1)`, uuid.New(), legacySucceeded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,state,payload,cookie_hash,max_attempts)
+		VALUES($1,$2,'failed',jsonb_build_object('username','','password','','cookie','legacy_failed_cookie'),encode(sha256(convert_to('legacy_failed_cookie','UTF8')),'hex'),1)`, uuid.New(), legacyFailed); err != nil {
+		t.Fatal(err)
+	}
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"max_attempts": 1})
+	if code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
+		t.Fatalf("copy-consistent: %d %s", code, body)
+	}
+	var state string
+	var deletedAt *time.Time
+	var harvestText *string
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,deleted_at,harvest_text FROM roblox_accounts WHERE id=$1`, legacySucceeded).Scan(&state, &deletedAt, &harvestText); err != nil {
+		t.Fatal(err)
+	}
+	if state != "harvested" || deletedAt != nil || harvestText == nil || *harvestText != "legacy:legacypass:rotated_legacy" {
+		t.Fatalf("legacy succeeded copy was not healed: state=%s deleted_at=%v harvest_text=%v", state, deletedAt, harvestText)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,deleted_at FROM roblox_accounts WHERE id=$1`, legacyFailed).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "persistent" || deletedAt == nil {
+		t.Fatalf("legacy failed copy should be archived: state=%s deleted_at=%v", state, deletedAt)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT deleted_at FROM roblox_accounts WHERE id=$1`, fresh).Scan(&deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if deletedAt == nil {
+		t.Fatal("new copied account was not archived")
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "fail-machine", 1)
+	msg := p3Ready(t, conn)
+	if msg.Type != "job.assign" {
+		t.Fatalf("expected fresh job, got %#v", msg)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "bad_cookie", "error_message": "dead"}); ack.Type != "job.ack_result" {
+		t.Fatalf("failed result: %#v", ack)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,deleted_at FROM roblox_accounts WHERE id=$1`, fresh).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "persistent" || deletedAt == nil {
+		t.Fatalf("failed copied account returned to consistent: state=%s deleted_at=%v", state, deletedAt)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":0`) {
+		t.Fatalf("failed account was copied again: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":0`) {
+		t.Fatalf("failed account still counted as consistent: %d %s", code, body)
 	}
 }
 
@@ -765,5 +848,92 @@ func TestPhase3DisconnectHoldsSlotUntilLeaseExpires(t *testing.T) {
 	}
 	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerID).Scan(&active); err != nil || active != 0 {
 		t.Fatalf("requeue must free the slot: %d %v", active, err)
+	}
+}
+
+func TestPhase3QueuePause(t *testing.T) {
+	env := newPhase3(t)
+	if code, body := p3Create(t, env, "u:p:cookie_pause", 1); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/queue/not-a-route", nil); code != http.StatusNotFound {
+		t.Fatalf("wrong queue path should 404: %d %s", code, body)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/queue/pause", nil); code != http.StatusOK || !strings.Contains(body, `"paused":true`) {
+		t.Fatalf("pause: %d %s", code, body)
+	}
+	if code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/queue", nil); code != http.StatusOK || !strings.Contains(body, `"paused":true`) {
+		t.Fatalf("queue state: %d %s", code, body)
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "paused-machine", 1)
+	if msg := p3Ready(t, conn); msg.Type != "runner.idle" {
+		t.Fatalf("paused queue assigned a job: %#v", msg)
+	}
+	if queued := p3Queued(t, env); len(queued) != 1 {
+		t.Fatalf("paused job left queue: %#v", queued)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/queue/resume", nil); code != http.StatusOK || !strings.Contains(body, `"paused":false`) {
+		t.Fatalf("resume: %d %s", code, body)
+	}
+	if msg := p3Ready(t, conn); msg.Type != "job.assign" {
+		t.Fatalf("resumed queue did not assign: %#v", msg)
+	}
+}
+
+func TestPhase3CreateLimit(t *testing.T) {
+	env := newPhase3(t)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "a:b:cookie_a\nc:d:cookie_b\ne:f:cookie_c\n", "max_attempts": 1, "limit": 2,
+	})
+	if code != http.StatusCreated || !strings.Contains(body, `"inserted":2`) || !strings.Contains(body, `"ignored":1`) {
+		t.Fatalf("create with limit: %d %s", code, body)
+	}
+	if queued := p3Queued(t, env); len(queued) != 2 {
+		t.Fatalf("expected 2 jobs under limit, got %#v", queued)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "a:b:cookie_d", "max_attempts": 1, "limit": -1,
+	}); code != http.StatusBadRequest || !strings.Contains(body, "invalid_limit") {
+		t.Fatalf("negative limit: %d %s", code, body)
+	}
+}
+
+func TestPhase3CopyConsistentLimitAndRunner(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	for i, cookie := range []string{"consistent_a", "consistent_b", "consistent_c"} {
+		if _, err := env.store.DB.Exec(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,NULL,$2,'persistent')`, uuid.New(), cookie); err != nil {
+			t.Fatal(err)
+		}
+		_ = i
+	}
+	connA, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 2)
+	connB, runnerB := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{
+		"max_attempts": 2, "limit": 2, "runner_id": runnerB.String(),
+	})
+	if code != http.StatusCreated || !strings.Contains(body, `"copied":2`) {
+		t.Fatalf("limited copy-consistent: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":1`) {
+		t.Fatalf("limit copied wrong number of consistent accounts: %d %s", code, body)
+	}
+	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
+		t.Fatalf("runner A took runner B's copied jobs: %#v", msg)
+	}
+	for i := 0; i < 2; i++ {
+		msg := p3Ready(t, connB)
+		job, _, _ := p3Work(t, msg)
+		if job["requested_runner_id"] != runnerB.String() {
+			t.Fatalf("copied job not targeted at runner B: %#v", job)
+		}
+	}
+	if msg := p3Ready(t, connB); msg.Type != "runner.idle" {
+		t.Fatalf("more than limit copied: %#v", msg)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{
+		"runner_id": uuid.NewString(),
+	}); code != http.StatusNotFound {
+		t.Fatalf("unknown copy runner should 404: %d %s", code, body)
 	}
 }

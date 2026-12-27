@@ -535,6 +535,7 @@
                 <p class="subtitle">Accounts completed in the Roblox client on machines behind a VPN. This app has its own tables, API and runners; it never changes the data of the main app.</p>
             </div>
             <div class="page-actions">
+                <button class="btn secondary" type="button" id="p3-pause">Pause queue</button>
                 <button class="btn secondary" type="button" id="p3-export">Export succeeded</button>
             </div>
         </div>
@@ -543,6 +544,10 @@
         <form class="card" id="p3-form" autocomplete="off">
             <h2>Create jobs</h2>
             <div class="form-grid">
+                <label class="field narrow">
+                    <span>Number of accounts</span>
+                    <input id="p3-limit" type="number" min="0" max="100000" step="1" value="10" inputmode="numeric" title="How many accounts to create or copy; 0 means all">
+                </label>
                 <label class="field narrow">
                     <span>Retries per account</span>
                     <input id="p3-max-attempts" type="number" min="1" max="100" step="1" value="3" inputmode="numeric">

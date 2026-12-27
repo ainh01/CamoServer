@@ -132,9 +132,11 @@ everyday workflow without using the API directly:
   the `phase3` schema, its own `/api/v3` API and WebSocket, and its own tab. It
   queues accounts for the client Phase 3 run on machines behind a VPN. Create
   jobs from `username:password:cookie` lines (username and password may be
-  empty), copy the main app's consistent (`persistent`) accounts without
-  touching them, filter jobs, cancel, retry a failed job, delete a finished
-  job and export the succeeded accounts in the `accounts.txt` format. The
+  empty), copy the main app's consistent (`persistent`) accounts into Phase 3
+  jobs (copying removes them from consistent at once, success promotes them to
+  harvested, failure/cancel/delete leaves them hidden), filter jobs, cancel,
+  retry a failed job, delete a finished job and export the succeeded accounts
+  in the `accounts.txt` format. The
   **Finish acc** checkbox (off by default) makes the admin runner verify the
   client login, run its local cookie bypass, change the password and fetch the
   real username before reporting the rotated cookie. A normal job succeeds on

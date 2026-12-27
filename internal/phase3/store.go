@@ -51,7 +51,8 @@ const jobColumns = `id,type,state,requested_runner_id,runner_id,roblox_account_i
 // Job is a Phase 3 job. The main app job type has no per-job attempt limit.
 type Job struct {
 	domain.Job
-	MaxAttempts int `json:"max_attempts"`
+	MaxAttempts int  `json:"max_attempts"`
+	FinishAcc   bool `json:"finish_acc"`
 }
 
 func scanJob(row pgx.Row) (Job, error) {
@@ -69,6 +70,7 @@ func scanJob(row pgx.Row) (Job, error) {
 		}
 	}
 	j.RobloxUsername, _ = j.Payload["username"].(string)
+	j.FinishAcc, _ = j.Payload["finish_acc"].(bool)
 	return j, nil
 }
 
@@ -148,12 +150,35 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 	_, _ = s.DB.Exec(ctx, `UPDATE phase3.runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
 }
 
+func (s *Store) QueuePaused(ctx context.Context) (bool, error) {
+	var paused bool
+	err := s.DB.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id`).Scan(&paused)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return paused, err
+}
+
+func (s *Store) SetQueuePaused(ctx context.Context, paused bool) error {
+	_, err := s.DB.Exec(ctx, `INSERT INTO phase3.queue_state(id,paused,updated_at) VALUES(true,$1,now())
+		ON CONFLICT (id) DO UPDATE SET paused=$1,updated_at=now()`, paused)
+	return err
+}
+
 func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return store.Assignment{}, err
 	}
 	defer tx.Rollback(ctx)
+	var paused bool
+	err = tx.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id FOR SHARE`).Scan(&paused)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return store.Assignment{}, err
+	}
+	if paused {
+		return store.Assignment{}, ErrNoJob
+	}
 	var slots, slotLimit int
 	var connected bool
 	var capabilities []string
@@ -206,6 +231,9 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	if err != nil {
 		return store.Assignment{}, err
 	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'info','assignment',$3,$4)`, jobID, attempt, fmt.Sprintf("attempt %d assigned", job.AttemptNumber), map[string]any{"runner_id": runnerID.String()}); err != nil {
+		return store.Assignment{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return store.Assignment{}, err
 	}
@@ -248,14 +276,22 @@ func (s *Store) Heartbeat(ctx context.Context, runnerID, attemptID uuid.UUID, cp
 }
 
 func (s *Store) StartAttempt(ctx context.Context, runnerID, attemptID uuid.UUID) error {
-	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='running' WHERE active_attempt_id=$1 AND runner_id=$2 AND state='assigned'`, attemptID, runnerID)
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='running' WHERE active_attempt_id=$1 AND runner_id=$2 AND state='assigned'`, attemptID, runnerID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("attempt is not assigned")
 	}
-	return nil
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) SELECT id,active_attempt_id,'info','assignment','runner acknowledged the attempt',$3 FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2`, attemptID, runnerID, map[string]any{"runner_id": runnerID.String()}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, level, phase, message string, data map[string]any) error {
@@ -315,7 +351,8 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	var attempts, maxAttempts int
 	var payload []byte
 	var originalHash string
-	err = tx.QueryRow(ctx, `SELECT id,state,attempt_number,max_attempts,payload,cookie_hash FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 FOR UPDATE`, attemptID, runnerID).Scan(&jobID, &state, &attempts, &maxAttempts, &payload, &originalHash)
+	var robloxAccountID *uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id,state,attempt_number,max_attempts,payload,cookie_hash,roblox_account_id FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 FOR UPDATE`, attemptID, runnerID).Scan(&jobID, &state, &attempts, &maxAttempts, &payload, &originalHash, &robloxAccountID)
 	if err != nil {
 		return isNotFound(err)
 	}
@@ -360,6 +397,15 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 		if text(account, "username") == "" || text(account, "password") == "" || text(account, "cookie") == "" {
 			return fmt.Errorf("a successful result must leave username, password and cookie non-empty")
 		}
+		if robloxAccountID != nil {
+			tag, err := tx.Exec(ctx, `UPDATE roblox_accounts SET username=$2,password=$3,cookie=$4,state='harvested',harvest_text=$2||':'||$3||':'||$4,deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *robloxAccountID, text(account, "username"), text(account, "password"), text(account, "cookie"))
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("copied account is no longer consistent")
+			}
+		}
 	}
 	// A failed attempt returns to the queue while attempts remain; a canceled
 	// one is final, as is a failed attempt with no attempts left.
@@ -373,8 +419,22 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 		_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,payload=payload||$4::jsonb WHERE id=$1`, jobID, errorCode, errorMessage, encoded)
 	} else {
 		_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,result=$3,error_code=$4,error_message=$5,finished_at=$6,lease_expires_at=NULL,active_attempt_id=NULL,payload=payload||$7::jsonb WHERE id=$1`, jobID, next, result, errorCode, errorMessage, finished, encoded)
+		if err == nil && next != "succeeded" && robloxAccountID != nil {
+			_, err = tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *robloxAccountID)
+		}
 	}
 	if err != nil {
+		return err
+	}
+	eventMessage := fmt.Sprintf("attempt %d %s", attempts, outcome)
+	if errorCode != "" || errorMessage != "" {
+		eventMessage += ": " + strings.TrimSpace(errorCode+" "+errorMessage)
+	}
+	eventLevel := "info"
+	if outcome != "succeeded" {
+		eventLevel = "error"
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,$3,'result',$4,$5)`, jobID, attemptID, eventLevel, eventMessage, map[string]any{"outcome": outcome}); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0),last_seen_at=now() WHERE id=$1`, runnerID); err != nil {
@@ -392,7 +452,7 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT id,runner_id,attempt_number,max_attempts,cancel_requested FROM phase3.jobs WHERE state IN ('assigned','running') AND ((lease_expires_at IS NOT NULL AND lease_expires_at<=now()) OR cancel_requested) ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	rows, err := tx.Query(ctx, `SELECT id,runner_id,attempt_number,max_attempts,cancel_requested,active_attempt_id,roblox_account_id FROM phase3.jobs WHERE state IN ('assigned','running') AND ((lease_expires_at IS NOT NULL AND lease_expires_at<=now()) OR cancel_requested) ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
 		return err
 	}
@@ -400,11 +460,13 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 		id, runner    uuid.UUID
 		attempts, max int
 		cancel        bool
+		attempt       *uuid.UUID
+		account       *uuid.UUID
 	}
 	var jobs []expired
 	for rows.Next() {
 		var item expired
-		if err := rows.Scan(&item.id, &item.runner, &item.attempts, &item.max, &item.cancel); err != nil {
+		if err := rows.Scan(&item.id, &item.runner, &item.attempts, &item.max, &item.cancel, &item.attempt, &item.account); err != nil {
 			rows.Close()
 			return err
 		}
@@ -430,9 +492,17 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$3,error_message=$4,finished_at=now() WHERE id=$1`, item.id, state, errorCode, errorMessage)
+			if err == nil && state != "succeeded" && item.account != nil {
+				_, err = tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *item.account)
+			}
 		}
 		if err != nil {
 			return err
+		}
+		if item.attempt != nil {
+			if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'error','lease',$3,$4)`, item.id, *item.attempt, errorCode+": "+errorMessage, map[string]any{"state": state}); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit(ctx)
@@ -464,12 +534,14 @@ type ImportResult struct {
 	Inserted   int
 	Duplicates int
 	Invalid    int
+	Ignored    int
 	Errors     []domain.ImportError
 }
 
-// InsertAccounts creates one job per line. A line whose cookie already has
-// an active job counts as a duplicate; an unreadable one is reported by line.
-func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID, finishAcc bool) (ImportResult, error) {
+// InsertAccounts creates one job per non-empty line, up to limit (0 means no
+// limit). A line whose cookie already has an active job counts as a duplicate;
+// an unreadable one is reported by line.
+func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (ImportResult, error) {
 	result := ImportResult{}
 	if runnerID != nil {
 		var exists bool
@@ -480,10 +552,16 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 			return result, ErrNotFound
 		}
 	}
+	processed := 0
 	for i, line := range strings.Split(text, "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
+		if limit > 0 && processed >= limit {
+			result.Ignored++
+			continue
+		}
+		processed++
 		account, err := parseLine(line)
 		if err != nil {
 			result.Invalid++
@@ -508,16 +586,60 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 	return result, nil
 }
 
-// CopyConsistent creates a job for every account of the main app that
-// finished Phase 1 and Phase 2 (state persistent, a cookie, no username yet)
-// and has no Phase 3 job. It reads the main tables and never writes them.
-func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, finishAcc bool) (int, error) {
-	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,max_attempts)
-		SELECT gen_random_uuid(),r.id,jsonb_build_object('username',COALESCE(r.username,''),'password',COALESCE(r.password,''),'cookie',r.cookie,'finish_acc',$2::boolean),encode(sha256(convert_to(r.cookie,'UTF8')),'hex'),$1
-		FROM roblox_accounts r
-		WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>'' AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
-		ON CONFLICT DO NOTHING`, maxAttempts, finishAcc)
+// CopyConsistent moves up to limit consistent accounts of the main app that
+// have no Phase 3 job yet into Phase 3 jobs (0 means all), optionally pinned
+// to one runner. The source row is archived in the same transaction, so an
+// account can never be copied or run twice; a successful run turns it back
+// into a harvested account. Rows copied by older servers are healed here too.
+func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (int, error) {
+	if runnerID != nil {
+		var exists bool
+		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
+			return 0, err
+		}
+		if !exists {
+			return 0, ErrNotFound
+		}
+	}
+	tx, err := s.DB.Begin(ctx)
 	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r
+		SET username=NULLIF(j.payload->>'username',''),password=NULLIF(j.payload->>'password',''),cookie=j.payload->>'cookie',state='harvested',
+			harvest_text=(j.payload->>'username')||':'||(j.payload->>'password')||':'||(j.payload->>'cookie'),deleted_at=NULL,updated_at=now()
+		FROM phase3.jobs j
+		WHERE j.roblox_account_id=r.id AND j.state='succeeded' AND r.state='persistent' AND r.deleted_at IS NULL
+			AND COALESCE(j.payload->>'username','')<>'' AND COALESCE(j.payload->>'password','')<>'' AND COALESCE(j.payload->>'cookie','')<>''`); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r SET deleted_at=now(),updated_at=now()
+		WHERE r.state='persistent' AND r.deleted_at IS NULL
+			AND EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)`); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `WITH eligible AS (
+			SELECT r.id FROM roblox_accounts r
+			WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>''
+				AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
+				AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.cookie_hash=encode(sha256(convert_to(r.cookie,'UTF8')),'hex'))
+				AND NOT EXISTS (SELECT 1 FROM jobs m WHERE m.roblox_account_id=r.id AND m.state IN ('queued','assigned','running'))
+			ORDER BY r.created_at,r.id
+			LIMIT CASE WHEN $3::int > 0 THEN $3::int ELSE NULL END
+			FOR UPDATE OF r SKIP LOCKED
+		), archived AS (
+			UPDATE roblox_accounts r SET deleted_at=now(),updated_at=now()
+			FROM eligible e WHERE r.id=e.id
+			RETURNING r.id,r.username,r.password,r.cookie
+		)
+		INSERT INTO phase3.jobs(id,roblox_account_id,requested_runner_id,payload,cookie_hash,max_attempts)
+		SELECT gen_random_uuid(),a.id,$4,jsonb_build_object('username',COALESCE(a.username,''),'password',COALESCE(a.password,''),'cookie',a.cookie,'finish_acc',$2::boolean),encode(sha256(convert_to(a.cookie,'UTF8')),'hex'),$1
+		FROM archived a ON CONFLICT DO NOTHING`, maxAttempts, finishAcc, limit, runnerID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
@@ -594,8 +716,8 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	defer tx.Rollback(ctx)
 	var state string
-	var runner, attempt *uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT state,runner_id,active_attempt_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &runner, &attempt)
+	var runner, attempt, account *uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT state,runner_id,active_attempt_id,roblox_account_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &runner, &attempt, &account)
 	if err != nil {
 		return CancelTarget{}, isNotFound(err)
 	}
@@ -610,6 +732,16 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,finished_at=now(),active_attempt_id=NULL,lease_expires_at=NULL WHERE id=$1`, id); err != nil {
 		return CancelTarget{}, err
+	}
+	if account != nil {
+		if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+			return CancelTarget{}, err
+		}
+	}
+	if attempt != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'warning','cancel','job canceled',$3)`, id, *attempt, map[string]any{}); err != nil {
+			return CancelTarget{}, err
+		}
 	}
 	return target, tx.Commit(ctx)
 }
@@ -630,17 +762,29 @@ func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {
 }
 
 func (s *Store) DeleteJob(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.DB.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1 AND state NOT IN ('queued','assigned','running')`, id)
+	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		if _, err := s.GetJob(ctx, id); err != nil {
-			return err
-		}
+	defer tx.Rollback(ctx)
+	var state string
+	var account *uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT state,roblox_account_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &account)
+	if err != nil {
+		return isNotFound(err)
+	}
+	if state == "queued" || state == "assigned" || state == "running" {
 		return ErrConflict
 	}
-	return nil
+	if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
+		return err
+	}
+	if account != nil && state != "succeeded" {
+		if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func text(account map[string]any, key string) string {

@@ -9,8 +9,11 @@ machine that connects to it.
 The same Phase 3 as the browser one in the main app, run in the Roblox client
 on a machine that connects through a VPN instead of a proxy. It is a separate
 app inside the server binary: its own schema, its own API and WebSocket
-endpoint, its own tab. It never writes to the tables of the main app, and the
-main app does not know it exists.
+endpoint, its own tab. The main app does not know it exists. The only writes to
+the main tables are the account lifecycle of a copied consistent account:
+copying archives the source row, a successful job turns it into a harvested
+account, and a failed/canceled/deleted job leaves it archived. No main-app job
+rows are created or changed.
 
 The server knows nothing about IP addresses. The machine rotates its VPN by
 itself after a number of successes configured on that machine; the server
@@ -45,15 +48,23 @@ One more button in the tab bar, one page, one script file. The page has:
   checkbox.
 - **Copy consistent accounts from main:** reads `roblox_accounts` rows with
   state `persistent` (the main app's "consistent" accounts: Phase 1 and
-  Phase 2 finished, a cookie, no Phase 3 yet) and creates a job for each one
-  not copied yet. It never writes to the main tables; the main app keeps
-  showing these rows as `persistent`.
+  Phase 2 finished, a cookie, no Phase 3 yet), creates one job per account not
+  copied yet and archives the source row in the same transaction, so the
+  account disappears from consistent immediately and cannot be copied or run
+  twice. A successful job turns that row into `harvested` with the new
+  username, password and cookie; a failed, canceled or deleted job leaves it
+  archived and never returns it to consistent. Startup migration
+  `010_phase3_consume.sql` heals rows copied by older servers (succeeded jobs
+  become harvested, the rest archived).
 - **All jobs:** username, state, runner, attempt, error, created, finished.
   Filters by state and text. Actions: **Cancel** for a queued or active job,
   **Retry** for a failed job, **Delete** for a job that is not running. A
   running job can be cancelled. Cancellation finalizes that job immediately;
   its late result is acknowledged and ignored.
-- **Job detail:** the events of one job, as in the main Jobs tab.
+- **Job detail:** state, runner, attempt, finish-acc flag, error and the events
+  of one job. The server records assignment, acknowledgement, lease expiration
+  and result events itself, so a job is never blank even when the runner sends
+  no progress events.
 - **Runners:** one row per machine: name, connected, active jobs of slots,
   CPU and RAM, last seen. **New runner** is not needed: a machine registers
   itself with its name and its number of worker sessions, as the main runners
@@ -127,6 +138,12 @@ CREATE TABLE phase3.job_events (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX phase3_job_events_job_idx ON phase3.job_events(job_id, id);
+
+CREATE TABLE phase3.queue_state (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    paused boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
 ```
 
 Rules:
@@ -141,6 +158,8 @@ Rules:
 - A lease expires two minutes after its last renewal. The server then counts
   the attempt as failed and requeues the job if attempts remain.
 - On server start every Phase 3 runner is set to `connected = false`.
+- When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;
+  attempts already leased continue until the runner reports their result.
 - A job copied from the main app is copied once; its `roblox_account_id` is a
   plain uuid value, not a foreign key.
 
@@ -197,8 +216,11 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `GET /api/v3/summary` | Counts per state |
 | `GET /api/v3/runners` | List runners |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
-| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?}`; at most 100,000 rows, one job per line; returns inserted, duplicates and rejected lines |
-| `POST /api/v3/jobs/copy-consistent` | Body `{finish_acc?}`; copy consistent accounts from main; returns the number inserted |
+| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `limit` caps the non-empty rows processed (0 or omitted means all); returns inserted, duplicates, ignored and rejected lines |
+| `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, and archive the sources; returns the number inserted |
+| `GET /api/v3/queue` | Queue assignment state: `{paused}` |
+| `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
+| `POST /api/v3/queue/resume` | Resume assignment |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
 | `POST /api/v3/jobs/{id}/cancel` | Cancel |
@@ -206,9 +228,13 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
 | `GET /api/v3/jobs/export` | The succeeded jobs as `username:password:cookie` lines |
 
+The queue pause gate is server-side and does not cancel or interrupt attempts already leased; it only stops new `job.assign` envelopes until resumed.
+
 ## 7. Layout in the repository
 
 - `internal/store/migrations/009_phase3.sql`: the schema in section 4.
+- `internal/store/migrations/010_phase3_consume.sql`: heals main accounts copied
+  by older servers.
 - `internal/phase3/store.go`: the store operations over the `phase3` tables,
   implementing `runnerhub.Store`.
 - `internal/httpapi/phase3.go`: the HTTP routes and the Phase 3 WebSocket
