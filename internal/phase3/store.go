@@ -189,10 +189,11 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 }
 
 // requeueActiveJobs releases every active attempt of one runner (or of all
-// runners when runnerID is nil) without consuming an attempt. A disconnect or
-// reconnect is infrastructure loss, not an account failure.
+// runners when runnerID is nil). The attempt that was in flight stays counted,
+// so a runner that keeps dropping connections exhausts max_attempts instead of
+// looping forever on attempt 1.
 func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, errorCode, errorMessage string) error {
-	query := `SELECT id,active_attempt_id,cancel_requested,roblox_account_id FROM phase3.jobs WHERE state IN ('assigned','running')`
+	query := `SELECT id,active_attempt_id,cancel_requested,roblox_account_id,attempt_number,max_attempts FROM phase3.jobs WHERE state IN ('assigned','running')`
 	args := []any{}
 	if runnerID != nil {
 		query += ` AND runner_id=$1`
@@ -204,15 +205,17 @@ func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, erro
 		return err
 	}
 	type activeJob struct {
-		id      uuid.UUID
-		attempt *uuid.UUID
-		cancel  bool
-		account *uuid.UUID
+		id          uuid.UUID
+		attempt     *uuid.UUID
+		cancel      bool
+		account     *uuid.UUID
+		attempts    int
+		maxAttempts int
 	}
 	var jobs []activeJob
 	for rows.Next() {
 		var item activeJob
-		if err := rows.Scan(&item.id, &item.attempt, &item.cancel, &item.account); err != nil {
+		if err := rows.Scan(&item.id, &item.attempt, &item.cancel, &item.account, &item.attempts, &item.maxAttempts); err != nil {
 			rows.Close()
 			return err
 		}
@@ -227,14 +230,22 @@ func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, erro
 		state := "queued"
 		if item.cancel {
 			state, code, message = "canceled", "canceled", "job canceled"
+		} else if item.attempts >= item.maxAttempts {
+			state, message = "failed", "attempt limit reached"
 		}
 		if state == "queued" {
-			if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,attempt_number=GREATEST(attempt_number-1,0),error_code=$2,error_message=$3 WHERE id=$1`, item.id, code, message); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3 WHERE id=$1`, item.id, code, message); err != nil {
 				return err
 			}
 		} else {
-			if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,finished_at=now() WHERE id=$1`, item.id, code, message); err != nil {
-				return err
+			if state == "canceled" {
+				if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='canceled',cancel_requested=true,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,finished_at=now() WHERE id=$1`, item.id, code, message); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='failed',active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3,finished_at=now() WHERE id=$1`, item.id, code, message); err != nil {
+					return err
+				}
 			}
 			if item.account != nil {
 				if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *item.account); err != nil {
@@ -642,8 +653,8 @@ func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attempt
 }
 
 // ReapExpired requeues attempts whose lease ran out and finalizes jobs whose
-// cancellation no runner confirmed. Lease expiry is infrastructure loss, not
-// an account failure, so it does not consume an attempt.
+// cancellation no runner confirmed. An expired attempt stays counted toward
+// max_attempts, matching a dropped runner connection.
 func (s *Store) ReapExpired(ctx context.Context) error {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -681,10 +692,12 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 		state, errorCode, errorMessage := "queued", "lease_expired", "attempt lease expired; job requeued"
 		if item.cancel {
 			state, errorCode, errorMessage = "canceled", "canceled", "job canceled"
+		} else if item.attempts >= item.max {
+			state, errorMessage = "failed", "attempt limit reached"
 		}
 		var err error
 		if state == "queued" {
-			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,attempt_number=GREATEST(attempt_number-1,0),error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
+			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$2,error_message=$3 WHERE id=$1`, item.id, errorCode, errorMessage)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE phase3.jobs SET state=$2,active_attempt_id=NULL,lease_expires_at=NULL,error_code=$3,error_message=$4,finished_at=now() WHERE id=$1`, item.id, state, errorCode, errorMessage)
 			if err == nil && state != "succeeded" && item.account != nil {
@@ -925,8 +938,9 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	defer tx.Rollback(ctx)
 	var state string
+	var attempts int
 	var runner, attempt, account *uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT state,runner_id,active_attempt_id,roblox_account_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &runner, &attempt, &account)
+	err = tx.QueryRow(ctx, `SELECT state,attempt_number,runner_id,active_attempt_id,roblox_account_id FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state, &attempts, &runner, &attempt, &account)
 	if err != nil {
 		return CancelTarget{}, isNotFound(err)
 	}
@@ -935,13 +949,18 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
 	if state == "queued" {
-		// A queued account has not run yet: deleting the job and making the
-		// copied consistent row visible again avoids wasting it.
+		// A job that never ran returns its copied account to consistent. One
+		// that already consumed an attempt stays deleted; canceling must not
+		// put an attempted account back into consistent storage.
 		if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
 			return CancelTarget{}, err
 		}
 		if account != nil {
-			if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+			if attempts == 0 {
+				if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
+					return CancelTarget{}, err
+				}
+			} else if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
 				return CancelTarget{}, err
 			}
 		}

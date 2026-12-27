@@ -12,8 +12,9 @@ app inside the server binary: its own schema, its own API and WebSocket
 endpoint, its own tab. The main app does not know it exists. The only writes to
 the main tables are the account lifecycle of a copied consistent account:
 copying archives the source row, a successful job turns it into a harvested
-account, canceling a queued job deletes it and restores the consistent row,
-and a failed, active-canceled or deleted job leaves it archived. No main-app
+account, canceling a queued job that never ran deletes it and restores the
+consistent row, and an attempted job that is canceled, fails after max
+attempts, or is deleted leaves it archived. No main-app
 job rows are created or changed.
 
 The server knows nothing about IP addresses. The machine rotates its VPN by
@@ -55,16 +56,18 @@ One more button in the tab bar, one page, one script file. The page has:
   copied yet and archives the source row in the same transaction, so the
   account disappears from consistent immediately and cannot be copied or run
   twice. A successful job turns that row into `harvested` with the new
-  username, password and cookie. Canceling a queued job deletes the job and
-  makes the copied row consistent again so the account is not wasted. A
-  failed, active-canceled or deleted job leaves it archived and never returns
-  it to consistent. Startup migration `010_phase3_consume.sql` heals rows
+  username, password and cookie. Canceling a queued job that never ran deletes
+  the job and makes the copied row consistent again so the account is not
+  wasted; canceling a requeued job that already used an attempt leaves its row
+  archived. A failed (including after max attempts), active-canceled or
+  deleted job leaves it archived and never returns it to consistent. Startup migration `010_phase3_consume.sql` heals rows
   copied by older servers (succeeded jobs become harvested, the rest archived).
 - **All jobs:** username, state, runner, attempt, error, created, finished,
   100 per page with Previous/Next. Filters by state and text. Actions:
   **Cancel** for a queued or active job, **Retry** for a failed job, **Delete**
   for a job that is not running. A queued job is canceled and deleted
-  immediately, restoring any copied account. An active job is marked
+  immediately; its copied account is restored only if no attempt ran, and
+  stays deleted otherwise. An active job is marked
   `cancel_requested` and finalized only after the runner confirms or the
   reaper times it out; its slot stays held until then. A late success that
   arrives while the job is still requeued is applied instead of discarded.
@@ -165,11 +168,12 @@ Rules:
 - A failed attempt is retried until `attempt_number` reaches `max_attempts`;
   then the job is `failed` for good, and **Retry** gives it another attempt.
   A canceled job can also be retried.
-- Infrastructure loss does not consume an attempt: when a runner disconnects,
+- An in-flight attempt always stays counted. When a runner disconnects,
   reconnects, or a lease expires without a result, its assigned/running jobs
-  return to `queued`, the runner's `active_slots` resets, and the attempt
-  counter is restored. On server start every stored runner is disconnected
-  and all active attempts are requeued the same way.
+  return to `queued` on the same `attempt_number`; the next assignment is the
+  next attempt, and once `max_attempts` is reached the job becomes `failed`.
+  The runner's `active_slots` resets, and on server start every stored runner
+  is disconnected and active attempts are requeued the same way.
 - When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;
   attempts already leased continue until the runner reports their result.
 - A job copied from the main app is copied once; its `roblox_account_id` is a
@@ -241,7 +245,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `POST /api/v3/jobs/clean-done` | Delete succeeded, failed and canceled jobs (queued and active kept); returns `{cleaned}` |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
-| `POST /api/v3/jobs/{id}/cancel` | Cancel; a queued job is deleted and its copied account restored to consistent, an active job waits for the runner |
+| `POST /api/v3/jobs/{id}/cancel` | Cancel; a queued job is deleted and its copied account is restored to consistent only if it never ran, otherwise the account stays deleted; an active job waits for the runner |
 | `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt |
 | `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
 | `GET /api/v3/jobs/export` | The succeeded jobs as `username:password:cookie` lines |

@@ -135,8 +135,9 @@ everyday workflow without using the API directly:
   accounts are in storage. Pick how many accounts to copy, an optional runner
   and **Finish acc**, then **Copy consistent accounts**. Copying removes them
   from consistent at once, success promotes them to harvested, and canceling a
-  queued job deletes it and returns its account to consistent; failure,
-  active cancel or delete leaves the copied account hidden. The jobs list
+  queued job that never ran deletes it and returns its account to consistent;
+  a job that already used an attempt, failed after max attempts, was
+  active-canceled, or was deleted leaves the copied account hidden. The jobs list
   shows 100 per page, filters by state and text, paginates, cancels, retries a
   failed job, deletes a finished job, has **Clean done jobs** for all
   succeeded, failed and canceled history, and exports the succeeded accounts

@@ -708,6 +708,72 @@ func TestPhase3QueuedCancelRestoresConsistent(t *testing.T) {
 	}
 }
 
+func TestPhase3AttemptedCancelAndMaxFailuresStayDeleted(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	insert := func(uid, uname string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := env.store.DB.Exec(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,$2,$3,'persistent')`, id, uname, p3Cookie(uid, uname)); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Cancel a job that already ran once and got requeued: the account stays deleted.
+	firstAccount := insert("131313131", "attempted_cancel")
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1}); code != http.StatusCreated {
+		t.Fatalf("copy for attempted cancel: %d %s", code, body)
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-cancel", 1)
+	msg := p3Ready(t, conn)
+	_, _, _ = p3Work(t, msg)
+	conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		job := p3Job(t, env, msg.JobID.String())
+		if job["state"] == "queued" && job["attempt_number"].(float64) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("job did not requeue as attempt 1: %#v", job)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/cancel", nil); code != http.StatusNoContent {
+		t.Fatalf("cancel requeued attempted job: %d %s", code, body)
+	}
+	var deletedAt *time.Time
+	if err := env.store.DB.QueryRow(ctx, `SELECT deleted_at FROM roblox_accounts WHERE id=$1`, firstAccount).Scan(&deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if deletedAt == nil {
+		t.Fatal("canceling an attempted job must not restore the account to consistent")
+	}
+	// Fail the only attempt: the account stays deleted, not consistent.
+	secondAccount := insert("141414141", "max_failed")
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1, "max_attempts": 1}); code != http.StatusCreated {
+		t.Fatalf("copy for max failure: %d %s", code, body)
+	}
+	conn2, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-fail", 1)
+	msg2 := p3Ready(t, conn2)
+	_, _, _ = p3Work(t, msg2)
+	if ack := p3Result(t, conn2, msg2, map[string]any{"outcome": "failed", "error_code": "boom", "error_message": "failed"}); ack.Type != "job.ack_result" {
+		t.Fatalf("failed result ack: %#v", ack)
+	}
+	if job := p3Job(t, env, msg2.JobID.String()); job["state"] != "failed" {
+		t.Fatalf("job should be failed after max attempts: %#v", job)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT deleted_at FROM roblox_accounts WHERE id=$1`, secondAccount).Scan(&deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if deletedAt == nil {
+		t.Fatal("failed account must stay deleted")
+	}
+	if code, body := p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":0`) {
+		t.Fatalf("attempted accounts leaked back into consistent: %d %s", code, body)
+	}
+}
+
 func TestPhase3CleanDoneAndListTotal(t *testing.T) {
 	env := newPhase3(t)
 	if code, body := p3Create(t, env, "a:p:cookie_one\nb:p:cookie_two\nc:p:cookie_three\nd:p:cookie_four", 3); code != http.StatusCreated {
@@ -735,7 +801,7 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	cookieA := p3Cookie("333333331", "worker_a")
 	cookieB := p3Cookie("333333332", "worker_b")
 	cookieC := p3Cookie("333333333", "worker_c")
-	if code, body := p3Create(t, env, "u:p:"+cookieA+"\nu:p:"+cookieB+"\nu:p:"+cookieC, 2); code != http.StatusCreated {
+	if code, body := p3Create(t, env, "u:p:"+cookieA+"\nu:p:"+cookieB+"\nu:p:"+cookieC, 3); code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
 	}
 	// A main-app runner never receives a Phase 3 job, and vice versa.
@@ -776,8 +842,8 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	}
 	expire(first.JobID)
 	job := p3Job(t, env, first.JobID.String())
-	if job["state"] != "queued" || job["error_code"] != "lease_expired" || job["attempt_number"].(float64) != 0 {
-		t.Fatalf("expired attempt should requeue without consuming an attempt: %#v", job)
+	if job["state"] != "queued" || job["error_code"] != "lease_expired" || job["attempt_number"].(float64) != 1 {
+		t.Fatalf("expired attempt should consume attempt 1: %#v", job)
 	}
 	if ack := p3Result(t, connA, first, map[string]any{"outcome": "failed"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack for stale attempt, got %#v", ack)
@@ -796,14 +862,14 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	if msg.Type != "job.assign" || msg.JobID != first.JobID {
 		t.Fatalf("requeued job should go to the runner with less work: %#v", msg)
 	}
-	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 1 {
+	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 2 {
 		t.Fatalf("second attempt: %#v", job)
 	}
-	// Expiry is infrastructure loss, so it requeues again instead of failing.
+	// A second expiry keeps attempt 2 counted while attempts remain.
 	expire(first.JobID)
 	job = p3Job(t, env, first.JobID.String())
-	if job["state"] != "queued" || job["attempt_number"].(float64) != 0 {
-		t.Fatalf("repeated lease expiry should still requeue: %#v", job)
+	if job["state"] != "queued" || job["attempt_number"].(float64) != 2 {
+		t.Fatalf("second lease expiry should keep attempt 2 counted: %#v", job)
 	}
 	// A late success from the expired attempt is accepted by job id.
 	if err := env.store.CompleteLateResult(ctx, runnerB, first.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": cookieA}); err != nil {
@@ -919,14 +985,66 @@ func TestPhase3DisconnectRequeuesImmediately(t *testing.T) {
 		t.Fatalf("disconnect must free the slot immediately, active_slots=%d", active)
 	}
 	job := p3Job(t, env, msg.JobID.String())
-	if job["state"] != "queued" || job["error_code"] != "runner_disconnected" || job["attempt_number"].(float64) != 0 {
-		t.Fatalf("disconnect must requeue immediately: %#v", job)
+	if job["state"] != "queued" || job["error_code"] != "runner_disconnected" || job["attempt_number"].(float64) != 1 {
+		t.Fatalf("disconnect must requeue with attempt 1 consumed: %#v", job)
 	}
 	if err := env.store.CompleteLateResult(ctx, runnerID, msg.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": "cookie_d"}); err != nil {
 		t.Fatalf("late success after disconnect: %v", err)
 	}
 	if job = p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
 		t.Fatalf("late success should finish the requeued job: %#v", job)
+	}
+}
+
+func TestPhase3DisconnectConsumesAttemptsUntilFailed(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,NULL,$2,'persistent')`, uuid.New(), "cookie_exhaust"); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"max_attempts": 2}); code != http.StatusCreated {
+		t.Fatalf("copy: %d %s", code, body)
+	}
+	waitJob := func(id uuid.UUID, wantState string) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			job := p3Job(t, env, id.String())
+			if job["state"] == wantState {
+				return job
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("job stayed %#v, want state %s", job, wantState)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	conn1, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-1", 1)
+	msg := p3Ready(t, conn1)
+	_, _, _ = p3Work(t, msg)
+	conn1.Close()
+	job := waitJob(msg.JobID, "queued")
+	if job["attempt_number"].(float64) != 1 {
+		t.Fatalf("first disconnect should keep attempt 1 counted: %#v", job)
+	}
+	conn2, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-2", 1)
+	msg2 := p3Ready(t, conn2)
+	if msg2.Type != "job.assign" || msg2.JobID != msg.JobID {
+		t.Fatalf("requeued job should be assigned as attempt 2: %#v", msg2)
+	}
+	_, _, _ = p3Work(t, msg2)
+	if job = p3Job(t, env, msg.JobID.String()); job["attempt_number"].(float64) != 2 {
+		t.Fatalf("second assignment should be attempt 2: %#v", job)
+	}
+	conn2.Close()
+	job = waitJob(msg.JobID, "failed")
+	if job["attempt_number"].(float64) != 2 || job["error_code"] != "runner_disconnected" {
+		t.Fatalf("disconnect past max_attempts should fail the job: %#v", job)
+	}
+	accountID := job["roblox_account_id"].(string)
+	var archived bool
+	if err := env.store.DB.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM roblox_accounts WHERE id=$1`, accountID).Scan(&archived); err != nil || !archived {
+		t.Fatalf("failed copied account should stay archived: archived=%v err=%v", archived, err)
 	}
 }
 
