@@ -236,12 +236,21 @@ class Dashboard(unittest.TestCase):
         ) as request_info:
             page.click('#p3-submit')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3})
+            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': False})
         expect(page.locator('#p3-msg')).to_contain_text('Created 2')
+        page.check('#p3-finish-acc')
+        page.fill('#p3-text', 'p3-user:p3-pass:p3-cookie')
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v3/jobs') and request.method == 'POST'
+        ) as request_info:
+            page.click('#p3-submit')
+        self.assertEqual(json.loads(request_info.value.post_data), {
+            'text': 'p3-user:p3-pass:p3-cookie', 'max_attempts': 3, 'finish_acc': True})
         with page.expect_request(
             lambda request: request.url.endswith('/api/v3/jobs/copy-consistent') and request.method == 'POST'
-        ):
+        ) as request_info:
             page.click('#p3-copy')
+        self.assertEqual(json.loads(request_info.value.post_data), {'finish_acc': True})
         expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
         with page.expect_download() as download_info:
             page.click('#p3-export')

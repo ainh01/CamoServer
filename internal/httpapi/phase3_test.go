@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -116,6 +117,13 @@ func p3JSON(value any) []byte {
 	return data
 }
 
+// p3Cookie builds a Roblox warning cookie whose base64 protobuf carries the
+// uid and uname the server must verify a successful result against.
+func p3Cookie(uid, uname string) string {
+	raw := append([]byte("x uname\x08"+uname+" uid\x07"+uid+" "), bytes.Repeat([]byte("a"), 40)...)
+	return "_|WARNING:" + base64.RawStdEncoding.EncodeToString(raw)
+}
+
 func p3Create(t *testing.T, env p3Env, text string, maxAttempts int) (int, string) {
 	t.Helper()
 	return p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{"text": text, "max_attempts": maxAttempts})
@@ -150,6 +158,10 @@ func p3Queued(t *testing.T, env p3Env) []map[string]any {
 }
 
 func p3Dial(t *testing.T, base, path string, name string, slots int) (*websocket.Conn, uuid.UUID) {
+	return p3DialCapabilities(t, base, path, name, slots, []string{})
+}
+
+func p3DialCapabilities(t *testing.T, base, path string, name string, slots int, capabilities []string) (*websocket.Conn, uuid.UUID) {
 	t.Helper()
 	runnerID := uuid.New()
 	wsURL := "ws" + strings.TrimPrefix(base, "http") + path + "?runner_id=" + runnerID.String()
@@ -158,7 +170,7 @@ func p3Dial(t *testing.T, base, path string, name string, slots int) (*websocket
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": name, "os": "windows", "app_version": "dev", "slot_limit": slots, "capabilities": []string{}})})
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(map[string]any{"name": name, "os": "windows", "app_version": "dev", "slot_limit": slots, "capabilities": capabilities})})
 	if welcome := readEnvelope(t, conn); welcome.Type != "runner.welcome" {
 		t.Fatalf("expected runner.welcome, got %#v", welcome)
 	}
@@ -177,7 +189,7 @@ func p3Result(t *testing.T, conn *websocket.Conn, msg runnerhub.Envelope, result
 	return readEnvelope(t, conn)
 }
 
-func p3Work(t *testing.T, msg runnerhub.Envelope) (map[string]any, map[string]any) {
+func p3Work(t *testing.T, msg runnerhub.Envelope) (map[string]any, map[string]any, map[string]any) {
 	t.Helper()
 	if msg.Type != "job.assign" {
 		t.Fatalf("expected job.assign, got %#v", msg)
@@ -193,12 +205,13 @@ func p3Work(t *testing.T, msg runnerhub.Envelope) (map[string]any, map[string]an
 	if account == nil {
 		t.Fatalf("assignment has no roblox account: %#v", payload.Work)
 	}
-	return payload.Job, account
+	return payload.Job, account, payload.Work
 }
 
 func TestPhase3ImportCopyAndExport(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
+	consistentCookie := p3Cookie("111111111", "consistent")
 	// Main-app inventory: one consistent account, one harvested, one archived.
 	for _, row := range []struct {
 		username string
@@ -206,7 +219,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 		state    string
 		deleted  bool
 	}{
-		{"", "main_cookie_consistent", "persistent", false},
+		{"", consistentCookie, "persistent", false},
 		{"doneuser", "main_cookie_harvested", "harvested", false},
 		{"", "main_cookie_archived", "persistent", true},
 	} {
@@ -215,7 +228,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"finish_acc": true})
 	if code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
 		t.Fatalf("copy-consistent: %d %s", code, body)
 	}
@@ -224,7 +237,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	}
 	var state string
 	var phase3JobID *uuid.UUID
-	if err := env.store.DB.QueryRow(ctx, `SELECT state,phase3_job_id FROM roblox_accounts WHERE cookie='main_cookie_consistent'`).Scan(&state, &phase3JobID); err != nil {
+	if err := env.store.DB.QueryRow(ctx, `SELECT state,phase3_job_id FROM roblox_accounts WHERE cookie=$1`, consistentCookie).Scan(&state, &phase3JobID); err != nil {
 		t.Fatal(err)
 	}
 	if state != "persistent" || phase3JobID != nil {
@@ -270,10 +283,10 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	}
 
 	// The copied account has no username or password yet; the runner fills them in.
-	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "phase3-machine", 2)
+	conn, _ := p3DialCapabilities(t, env.phaseURL, "/api/v3/ws", "phase3-machine", 2, []string{"phase3", "finish_acc"})
 	msg := p3Ready(t, conn)
-	job, account := p3Work(t, msg)
-	if account["cookie"] != "main_cookie_consistent" || account["username"] != "" || account["password"] != "" {
+	job, account, work := p3Work(t, msg)
+	if account["cookie"] != consistentCookie || account["username"] != "" || account["password"] != "" || work["finish_acc"] != true {
 		t.Fatalf("unexpected work payload: %#v", account)
 	}
 	if job["roblox_account_id"] == nil || job["attempt_number"].(float64) != 1 || job["state"] != "assigned" {
@@ -294,7 +307,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if incomplete := p3Job(t, env, msg.JobID.String()); incomplete["state"] != "running" {
 		t.Fatalf("incomplete success finalized the job: %#v", incomplete)
 	}
-	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "new_user", "password": "new_pass", "roblox_cookie": "rotated_cookie"}); ack.Type != "job.ack_result" {
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "new_user", "password": "new_pass", "roblox_cookie": "rotated_cookie", "verified_uid": "111111111"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected job.ack_result, got %#v", ack)
 	}
 	finished := p3Job(t, env, msg.JobID.String())
@@ -324,11 +337,92 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if code, body = p3Create(t, env, "user1:pass1:cookie_active", 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":0`) || !strings.Contains(body, `"duplicates":1`) {
 		t.Fatalf("reimport while active: %d %s", code, body)
 	}
-	if code, body = p3Create(t, env, "user1:pass1:main_cookie_consistent", 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
+	if code, body = p3Create(t, env, "user1:pass1:"+consistentCookie, 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
 		t.Fatalf("reimport after finish: %d %s", code, body)
 	}
 	if code, _ = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/retry", nil); code != http.StatusConflict {
 		t.Fatalf("retrying a succeeded job should conflict: %d", code)
+	}
+}
+
+func TestPhase3RejectsUnverifiedSuccess(t *testing.T) {
+	env := newPhase3(t)
+	cookie := p3Cookie("444444444", "alice")
+	if code, body := p3Create(t, env, "alice:secret:"+cookie, 1); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "fake-machine", 1)
+	msg := p3Ready(t, conn)
+	p3Work(t, msg)
+
+	// The pre-verification runner sent the job cookie without proving that the
+	// account logged in; that must not finalize the job.
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "username": "taikhoan", "password": "matkhau", "roblox_cookie": cookie}); reply.Type != "error" {
+		t.Fatalf("success without verified_uid was accepted: %#v", reply)
+	}
+	wrongCookie := p3Cookie("555555555", "bob")
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": wrongCookie, "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("success with a different cookie was accepted: %#v", reply)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": cookie, "verified_uid": "555555555"}); reply.Type != "error" {
+		t.Fatalf("success with another account's uid was accepted: %#v", reply)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("success without roblox_cookie was accepted: %#v", reply)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] == "succeeded" {
+		t.Fatalf("rejected results finalized the job: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": cookie, "verified_uid": "444444444"}); ack.Type != "job.ack_result" {
+		t.Fatalf("verified success was rejected: %#v", ack)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
+		t.Fatalf("verified job: %#v", job)
+	}
+
+	if code, body := p3Create(t, env, "plain:pass:plain_cookie", 1); code != http.StatusCreated {
+		t.Fatalf("create plain cookie: %d %s", code, body)
+	}
+	msg = p3Ready(t, conn)
+	p3Work(t, msg)
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": "plain_cookie", "verified_uid": "444444444"}); reply.Type != "error" {
+		t.Fatalf("success for a cookie without an embedded uid was accepted: %#v", reply)
+	}
+	_ = p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "unverifiable"})
+}
+
+func TestPhase3FinishAccImport(t *testing.T) {
+	env := newPhase3(t)
+	flagCookie := p3Cookie("222222222", "flaguser")
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "flaguser:flagpass:" + flagCookie, "max_attempts": 1, "finish_acc": true,
+	})
+	if code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
+		t.Fatalf("create finish acc job: %d %s", code, body)
+	}
+	// An older runner does not advertise finish_acc and must leave this job
+	// queued instead of silently reporting cursor passage as a success.
+	oldConn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "old-machine", 1)
+	if msg := p3Ready(t, oldConn); msg.Type != "runner.idle" {
+		t.Fatalf("old runner received finish acc job: %#v", msg)
+	}
+	conn, _ := p3DialCapabilities(t, env.phaseURL, "/api/v3/ws", "flag-machine", 1, []string{"phase3", "finish_acc"})
+	msg := p3Ready(t, conn)
+	_, account, work := p3Work(t, msg)
+	if account["cookie"] != flagCookie || account["username"] != "flaguser" || work["finish_acc"] != true {
+		t.Fatalf("finish acc flag not assigned: %#v %#v", account, work)
+	}
+	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": flagCookie, "verified_uid": "222222222"}); reply.Type != "error" {
+		t.Fatalf("finish acc accepted an unchanged cookie: %#v", reply)
+	}
+	if job := p3Job(t, env, msg.JobID.String()); job["state"] != "assigned" && job["state"] != "running" {
+		t.Fatalf("unchanged-cookie result finalized the job: %#v", job)
+	}
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": "rotated_flag_cookie", "verified_uid": "222222222"}); ack.Type != "job.ack_result" {
+		t.Fatalf("rotated finish acc result was rejected: %#v", ack)
+	}
+	if code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil); code != http.StatusOK || body != "flaguser:flagpass:rotated_flag_cookie\n" {
+		t.Fatalf("finish acc export: %d %q", code, body)
 	}
 }
 
@@ -441,7 +535,10 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
-	if code, body := p3Create(t, env, "u:p:cookie_a\nu:p:cookie_b\nu:p:cookie_c", 2); code != http.StatusCreated {
+	cookieA := p3Cookie("333333331", "worker_a")
+	cookieB := p3Cookie("333333332", "worker_b")
+	cookieC := p3Cookie("333333333", "worker_c")
+	if code, body := p3Create(t, env, "u:p:"+cookieA+"\nu:p:"+cookieB+"\nu:p:"+cookieC, 2); code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
 	}
 	// A main-app runner never receives a Phase 3 job, and vice versa.
@@ -456,15 +553,18 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	// Shared evenly, as in the main app: with B idle, A is told to wait.
 	connA, runnerA := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 2)
 	first := p3Ready(t, connA)
-	p3Work(t, first)
+	_, _, firstWork := p3Work(t, first)
+	if firstWork["finish_acc"] != false {
+		t.Fatalf("default finish_acc should be false: %#v", firstWork)
+	}
 	connB, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
 	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
 		t.Fatalf("runner ahead of an idle one took more work: %#v", msg)
 	}
 	second := p3Ready(t, connB)
-	p3Work(t, second)
+	_, _, _ = p3Work(t, second)
 	third := p3Ready(t, connA)
-	p3Work(t, third)
+	_, _, _ = p3Work(t, third)
 
 	// An expired attempt returns to the queue while attempts remain, and its
 	// late result is acknowledged without effect.
@@ -489,11 +589,11 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 		t.Fatalf("stale result changed requeued job: %#v", job)
 	}
 	// B finished its job and has less work than A, so B gets the requeued job.
-	if ack := p3Result(t, connB, second, map[string]any{"outcome": "succeeded"}); ack.Type != "job.ack_result" {
+	if ack := p3Result(t, connB, second, map[string]any{"outcome": "succeeded", "roblox_cookie": cookieB, "verified_uid": "333333332"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack, got %#v", ack)
 	}
 	if job = p3Job(t, env, second.JobID.String()); job["state"] != "succeeded" {
-		t.Fatalf("succeeded without a cookie change: %#v", job)
+		t.Fatalf("verified success: %#v", job)
 	}
 	msg := p3Ready(t, connB)
 	if msg.Type != "job.assign" || msg.JobID != first.JobID {
@@ -555,9 +655,9 @@ func TestPhase3RequestedRunnerAndImportLimit(t *testing.T) {
 	if msg.Type != "job.assign" {
 		t.Fatalf("runner B did not receive its targeted job: %#v", msg)
 	}
-	_, account := p3Work(t, msg)
-	if account["cookie"] != "cookie_for_b" {
-		t.Fatalf("wrong targeted account: %#v", account)
+	_, account, work := p3Work(t, msg)
+	if account["cookie"] != "cookie_for_b" || work["finish_acc"] != false {
+		t.Fatalf("wrong targeted account: %#v %#v", account, work)
 	}
 }
 
@@ -592,7 +692,7 @@ func TestPhase3DisconnectHoldsSlotUntilLeaseExpires(t *testing.T) {
 	}
 	conn, runnerID := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine", 1)
 	msg := p3Ready(t, conn)
-	p3Work(t, msg)
+	_, _, _ = p3Work(t, msg)
 	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.event", MessageID: "ev", JobID: msg.JobID, AttemptID: msg.AttemptID, Payload: p3JSON(map[string]any{"message": "started"})})
 	conn.Close()
 	deadline := time.Now().Add(5 * time.Second)

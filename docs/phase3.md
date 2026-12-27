@@ -23,9 +23,11 @@ neither counts nor gates anything per IP.
    one job per free worker session, first in, first out.
 3. The machine puts the account into its local cookie pool. A worker session
    completes it in the Roblox client.
-4. The machine reports the result: `succeeded` with the username, password
-   and cookie, or `failed` with a reason. A failed job goes back to the queue
-   for its next attempt, as in the main app.
+4. The machine reports the result: `succeeded` with the username, password,
+   the job's cookie and the uid the worker proved it logged in as, or `failed`
+   with a reason. The server rejects a success whose cookie or uid does not
+   match the job; a failed job goes back to the queue for its next attempt, as
+   in the main app.
 5. After the number of successes set on the machine (25 by default; Roblox
    allows 29 per IP), the machine changes its VPN IP itself and continues.
 
@@ -36,7 +38,11 @@ One more button in the tab bar, one page, one script file. The page has:
 - **Create a job:** up to 100,000 `username:password:cookie` lines per request
   (username and password may be empty), the number of retries (default 3) and an
   optional runner. An import box accepts a file or pasted lines and creates
-  one job per line.
+  one job per line. The **Finish acc** checkbox defaults off; when on, the
+  job carries `finish_acc: true` so the runner runs its local cookie bypass
+  after the worker checks the account and reports success only if that bypass
+  succeeds (with the new cookie). **Copy consistent accounts** uses the same
+  checkbox.
 - **Copy consistent accounts from main:** reads `roblox_accounts` rows with
   state `persistent` (the main app's "consistent" accounts: Phase 1 and
   Phase 2 finished, a cookie, no Phase 3 yet) and creates a job for each one
@@ -151,14 +157,18 @@ differences are the address and the tables behind them.
 | `runner.heartbeat`, with or without an attempt id | `runner.heartbeat_ack` |
 | `job.ack` | none |
 | `job.event`, `job.progress` | none; stored as job events |
-| `job.result` with `{outcome, username?, password?, roblox_cookie?}` | `job.ack_result` |
+| `job.result` with `{outcome, username?, password?, roblox_cookie, verified_uid}` | `job.ack_result` |
 
-`CompleteAttempt` merges `username`, `password` and `roblox_cookie` (stored
-as `cookie`) into the job payload on success. The merged account must have a
-non-empty username, password and cookie; otherwise the attempt stays active
-and the runner can send a corrected result. A result for a finished job or a
-stale attempt is acknowledged and ignored. A canceled job's result is
-acknowledged and the job stays `canceled`.
+A successful result must carry `roblox_cookie` and `verified_uid`. For an
+ordinary job `roblox_cookie` must hash to the job's original cookie; for a
+`finish_acc` job it must be a different, rotated cookie. `verified_uid` must
+equal the uid inside the job's original warning cookie; a job cookie without a
+uid cannot be reported successful. `CompleteAttempt` merges `username`,
+`password` and `roblox_cookie` (stored as `cookie`) into the job payload on
+success. The merged account must have a non-empty username, password and
+cookie; otherwise the attempt stays active and the runner can send a corrected
+result. A result for a finished job or a stale attempt is acknowledged and
+ignored. A canceled job's result is acknowledged and the job stays `canceled`.
 
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
@@ -169,9 +179,10 @@ handler. It writes the cookie into the shared pool once, renews the lease
 while the entry is not passed, and reports the result when the pool cursor
 passes the entry (the worker pressed **Next** after the registration). The
 cursor also passes an entry skipped as a duplicate, so a job's cookie is
-added to the pool exactly once. An entry the cursor has not passed within an
-hour is reported failed. The VPN change is the machine's own business and is
-not visible to the server. That runner handler is not implemented yet.
+added to the pool exactly once. The assignment's `work.finish_acc` advertises
+the job's finish-acc mode. An entry the cursor has not passed within an hour
+is reported failed. The VPN change is the machine's own business and is not
+visible to the server. That runner handler is not implemented yet.
 
 ## 6. HTTP
 
@@ -183,8 +194,8 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `GET /api/v3/summary` | Counts per state |
 | `GET /api/v3/runners` | List runners |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
-| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?}`; at most 100,000 rows, one job per line; returns inserted, duplicates and rejected lines |
-| `POST /api/v3/jobs/copy-consistent` | Copy consistent accounts from main; returns the number inserted |
+| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?}`; at most 100,000 rows, one job per line; returns inserted, duplicates and rejected lines |
+| `POST /api/v3/jobs/copy-consistent` | Body `{finish_acc?}`; copy consistent accounts from main; returns the number inserted |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
 | `POST /api/v3/jobs/{id}/cancel` | Cancel |

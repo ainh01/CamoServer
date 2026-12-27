@@ -41,6 +41,7 @@ type phase3JobInput struct {
 	Text        string     `json:"text"`
 	MaxAttempts *int       `json:"max_attempts"`
 	RunnerID    *uuid.UUID `json:"runner_id"`
+	FinishAcc   bool       `json:"finish_acc"`
 }
 
 func (a *phase3API) maxAttempts(in phase3JobInput) (int, bool) {
@@ -104,7 +105,7 @@ func (a *phase3API) createJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "import_too_large", "at most 100000 account rows per request")
 		return
 	}
-	result, err := a.store.InsertAccounts(r.Context(), in.Text, maxAttempts, in.RunnerID)
+	result, err := a.store.InsertAccounts(r.Context(), in.Text, maxAttempts, in.RunnerID, in.FinishAcc)
 	if err != nil {
 		storeError(w, err)
 		return
@@ -124,7 +125,7 @@ func (a *phase3API) copyConsistent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 100")
 		return
 	}
-	copied, err := a.store.CopyConsistent(r.Context(), maxAttempts)
+	copied, err := a.store.CopyConsistent(r.Context(), maxAttempts, in.FinishAcc)
 	if err != nil {
 		storeError(w, err)
 		return

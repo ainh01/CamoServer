@@ -5,12 +5,15 @@
 package phase3
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -81,6 +84,52 @@ func cookieHash(cookie string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+var cookieChunkRE = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
+
+// cookieUID reads the account uid from the base64 protobuf inside a Roblox
+// warning cookie. It mirrors the identity parse the machines use so the server
+// can check a runner's verified_uid against the job's own cookie.
+func cookieUID(cookie string) string {
+	for _, chunk := range cookieChunkRE.FindAllString(cookie, -1) {
+		chunk = strings.TrimLeft(chunk, "_")
+		chunk = strings.NewReplacer("-", "+", "_", "/").Replace(chunk)
+		raw, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(chunk, "="))
+		if err != nil {
+			continue
+		}
+		if !bytes.Contains(raw, []byte("uname")) || !bytes.Contains(raw, []byte("uid")) {
+			continue
+		}
+		if uid := cookieLabelUID(raw); uid != "" {
+			return uid
+		}
+	}
+	return ""
+}
+
+func cookieLabelUID(raw []byte) string {
+	for i := 0; i+3 <= len(raw); i++ {
+		if string(raw[i:i+3]) != "uid" {
+			continue
+		}
+		if i > 0 && (raw[i-1] == '_' || raw[i-1] >= '0' && raw[i-1] <= '9' || raw[i-1] >= 'A' && raw[i-1] <= 'Z' || raw[i-1] >= 'a' && raw[i-1] <= 'z') {
+			continue
+		}
+		j := i + 3
+		for j < len(raw) && (raw[j] < 0x20 || raw[j] > 0x7e) {
+			j++
+		}
+		start := j
+		for j < len(raw) && raw[j] >= '0' && raw[j] <= '9' {
+			j++
+		}
+		if length := j - start; length >= 5 && length <= 20 {
+			return string(raw[start:j])
+		}
+	}
+	return ""
+}
+
 // ---------------------------------------------------------------- runner protocol
 
 func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error {
@@ -107,7 +156,8 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	defer tx.Rollback(ctx)
 	var slots, slotLimit int
 	var connected bool
-	err = tx.QueryRow(ctx, `SELECT active_slots,slot_limit,connected FROM phase3.runners WHERE id=$1 FOR UPDATE`, runnerID).Scan(&slots, &slotLimit, &connected)
+	var capabilities []string
+	err = tx.QueryRow(ctx, `SELECT active_slots,slot_limit,connected,capabilities FROM phase3.runners WHERE id=$1 FOR UPDATE`, runnerID).Scan(&slots, &slotLimit, &connected, &capabilities)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.Assignment{}, ErrNoJob
 	}
@@ -117,8 +167,15 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	if !connected || slots >= slotLimit {
 		return store.Assignment{}, ErrNoJob
 	}
+	finishAccCapable := false
+	for _, capability := range capabilities {
+		if capability == "finish_acc" {
+			finishAccCapable = true
+			break
+		}
+	}
 	var jobID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id=$1 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID).Scan(&jobID)
+	err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id=$1 AND ($2::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID, finishAccCapable).Scan(&jobID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Shared evenly, as in the main app: a runner ahead of the least-loaded
 		// connected runner with free capacity waits instead of taking more.
@@ -129,7 +186,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 		if leastBusy != nil && slots > *leastBusy {
 			return store.Assignment{}, ErrNoJob
 		}
-		err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id IS NULL ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`).Scan(&jobID)
+		err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id IS NULL AND ($1::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, finishAccCapable).Scan(&jobID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.Assignment{}, ErrNoJob
@@ -155,8 +212,10 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	cookie, _ := job.Payload["cookie"].(string)
 	username, _ := job.Payload["username"].(string)
 	password, _ := job.Payload["password"].(string)
+	finishAcc, _ := job.Payload["finish_acc"].(bool)
 	return store.Assignment{Job: job.Job, AttemptID: attempt, Payload: map[string]any{
 		"roblox_account": map[string]any{"username": username, "password": password, "cookie": cookie},
+		"finish_acc":     finishAcc,
 	}}, nil
 }
 
@@ -216,12 +275,13 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	return nil
 }
 
-// CompleteAttempt finalizes the active attempt of a job. A success may carry
-// the username, the password or a new cookie the account gained in the
-// client; what it does not carry keeps the imported value. The merged
-// account must have all three fields before a success is accepted.
-// cookie_hash keeps hashing the cookie the job was created with, so a changed
-// cookie can never collide with another job's.
+// CompleteAttempt finalizes the active attempt of a job. A success must carry
+// the job's cookie and the uid the worker proved it logged in as; a finish_acc
+// job must carry a rotated cookie instead. What a success does not carry keeps
+// the imported username or password. The merged account must have all three
+// fields before a success is accepted. cookie_hash keeps hashing the cookie the
+// job was created with, so a changed cookie can never collide with another
+// job's.
 func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UUID, result map[string]any) error {
 	outcome, _ := result["outcome"].(string)
 	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
@@ -254,7 +314,8 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	var state string
 	var attempts, maxAttempts int
 	var payload []byte
-	err = tx.QueryRow(ctx, `SELECT id,state,attempt_number,max_attempts,payload FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 FOR UPDATE`, attemptID, runnerID).Scan(&jobID, &state, &attempts, &maxAttempts, &payload)
+	var originalHash string
+	err = tx.QueryRow(ctx, `SELECT id,state,attempt_number,max_attempts,payload,cookie_hash FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 FOR UPDATE`, attemptID, runnerID).Scan(&jobID, &state, &attempts, &maxAttempts, &payload, &originalHash)
 	if err != nil {
 		return isNotFound(err)
 	}
@@ -265,6 +326,33 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 		var account map[string]any
 		if err := json.Unmarshal(payload, &account); err != nil {
 			return err
+		}
+		finishAcc, _ := account["finish_acc"].(bool)
+		originalCookie := text(account, "cookie")
+		resultCookie, _ := result["roblox_cookie"].(string)
+		if resultCookie == "" {
+			return fmt.Errorf("a successful result must include roblox_cookie")
+		}
+		if finishAcc {
+			if cookieHash(resultCookie) == originalHash {
+				return fmt.Errorf("finish_acc success requires a rotated cookie")
+			}
+		} else if cookieHash(resultCookie) != originalHash {
+			return fmt.Errorf("a successful result must use the job cookie")
+		}
+		expectedUID := cookieUID(originalCookie)
+		if expectedUID == "" {
+			return fmt.Errorf("job cookie has no uid to verify")
+		}
+		verifiedUID, _ := result["verified_uid"].(string)
+		if verifiedUID == "" {
+			return fmt.Errorf("a successful result must include verified_uid")
+		}
+		if verifiedUID != expectedUID {
+			return fmt.Errorf("verified_uid does not match the job cookie")
+		}
+		if rotatedUID := cookieUID(resultCookie); rotatedUID != "" && rotatedUID != expectedUID {
+			return fmt.Errorf("rotated cookie belongs to another account")
 		}
 		for key, value := range updates {
 			account[key] = value
@@ -381,7 +469,7 @@ type ImportResult struct {
 
 // InsertAccounts creates one job per line. A line whose cookie already has
 // an active job counts as a duplicate; an unreadable one is reported by line.
-func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID) (ImportResult, error) {
+func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID, finishAcc bool) (ImportResult, error) {
 	result := ImportResult{}
 	if runnerID != nil {
 		var exists bool
@@ -402,6 +490,7 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 			result.Errors = append(result.Errors, domain.ImportError{Line: i + 1, Message: err.Error()})
 			continue
 		}
+		account["finish_acc"] = finishAcc
 		payload, err := json.Marshal(account)
 		if err != nil {
 			return result, err
@@ -422,12 +511,12 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 // CopyConsistent creates a job for every account of the main app that
 // finished Phase 1 and Phase 2 (state persistent, a cookie, no username yet)
 // and has no Phase 3 job. It reads the main tables and never writes them.
-func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int) (int, error) {
+func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, finishAcc bool) (int, error) {
 	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,max_attempts)
-		SELECT gen_random_uuid(),r.id,jsonb_build_object('username',COALESCE(r.username,''),'password',COALESCE(r.password,''),'cookie',r.cookie),encode(sha256(convert_to(r.cookie,'UTF8')),'hex'),$1
+		SELECT gen_random_uuid(),r.id,jsonb_build_object('username',COALESCE(r.username,''),'password',COALESCE(r.password,''),'cookie',r.cookie,'finish_acc',$2::boolean),encode(sha256(convert_to(r.cookie,'UTF8')),'hex'),$1
 		FROM roblox_accounts r
 		WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>'' AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
-		ON CONFLICT DO NOTHING`, maxAttempts)
+		ON CONFLICT DO NOTHING`, maxAttempts, finishAcc)
 	if err != nil {
 		return 0, err
 	}

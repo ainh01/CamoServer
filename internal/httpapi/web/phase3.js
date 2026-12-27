@@ -322,7 +322,7 @@
             return;
         }
         const maxAttempts = Number($("p3-max-attempts").value || 3);
-        const body = { text, max_attempts: maxAttempts };
+        const body = { text, max_attempts: maxAttempts, finish_acc: $("p3-finish-acc").checked };
         const runnerId = $("p3-runner").value;
         if (runnerId) body.runner_id = runnerId;
         p3SetMsg("Creating…", "");
@@ -344,7 +344,7 @@
         p3SetMsg("Copying…", "");
         p3SetErrors(null);
         try {
-            const { data } = await p3Api("/jobs/copy-consistent", { method: "POST", body: {} });
+            const { data } = await p3Api("/jobs/copy-consistent", { method: "POST", body: { finish_acc: $("p3-finish-acc").checked } });
             p3SetMsg(`Copied ${data.copied || 0} consistent account${data.copied === 1 ? "" : "s"}.`, "ok");
             await p3Load();
         } catch (error) {

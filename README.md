@@ -122,7 +122,11 @@ everyday workflow without using the API directly:
   jobs from `username:password:cookie` lines (username and password may be
   empty), copy the main app's consistent (`persistent`) accounts without
   touching them, filter jobs, cancel, retry a failed job, delete a finished
-  job and export the succeeded accounts in the `accounts.txt` format. Its runners
+  job and export the succeeded accounts in the `accounts.txt` format. The
+  **Finish acc** checkbox (off by default) makes the admin runner run its
+  local cookie bypass after a worker claims the account and report success
+  only with the bypassed cookie. A successful result must carry the job cookie
+  or the rotated finish-acc cookie and the worker-verified account uid. Its runners
   register themselves with their number of worker sessions. The server knows
   nothing about IP addresses; each machine rotates its own VPN. See
   [`docs/phase3.md`](docs/phase3.md).
