@@ -77,10 +77,13 @@ One more button in the tab bar, one page, one script file. The page has:
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
   no progress events.
-- **Runners:** one row per machine: name, connected, ready/maintenance,
-  active jobs of configured worker limit, proxy count, CPU and RAM, last seen.
-  **New runner** is not needed: a machine registers itself with its name and
-  worker limit. The Board editor and the Phase 3 Admin stay in sync through
+- **Runners:** one compact row per machine with only the name, a round
+  connected/disconnected light, ready/maintenance, proxy count and **Edit**.
+  Rows sort ready before maintenance, connected before disconnected, then by
+  name on both the Phase 3 tab and Master Board. **New runner** is not needed: a
+  machine registers itself with its name and worker limit. **Edit** opens the
+  same revision-conflict-aware editor as Master Board. The Board editor and the
+  Phase 3 Admin stay in sync through
   the revisioned snapshot API below: the editor saves name, state, worker
   limit `1-10` and the ordered proxy list (`[]` is valid) from the snapshot
   revision it loaded; the server pushes the change to the connected Admin and
@@ -96,23 +99,25 @@ One more button in the tab bar, one page, one script file. The page has:
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the
   archive in the same transaction. A downloaded job is never returned again.
-  Downloaded accounts leave the pending bin but still count toward the total
-  harvested target (`GET /api/v1/roblox-accounts/summary` field
-  `harvested_total`); `GET /api/v3/summary` reports `pending_download` for
-  succeeded jobs not yet exported. On Master Board the large Phase 3 number is
-  `harvested_total` (including downloaded/archived rows), while `Trong kho`
-  shows live non-deleted `state='harvested'` rows; download never changes those
-  counter definitions.
+  `GET /api/v3/summary` reports `pending_download` for succeeded jobs not yet
+  exported, and that pending count is the Master Board **Acc phase 3** figure
+  and the target count. Downloading lowers it, so the next automation tick may
+  copy replacement Phase 3 jobs from eligible consistent accounts. The main
+  summary still exposes archive-inclusive `harvested_total` and `phase2_bin`
+  for other consumers, while the Phase 3 card's `Trong kho` shows live
+  non-deleted `state='harvested'` rows.
 - **Master Board automation:** the server evaluates `auto_buy_below` (available
   Google accounts, `state='available'` and not archived, below threshold → buy
   the shortfall from Mailedu capped at `floor(balance / 126 VND)`), `auto_reg_below`
   (persistent Phase 2 accounts, `state='persistent'` and not archived, below
   threshold → create `phase1_phase2_harvest` jobs for the shortfall minus active
-  jobs that will produce consistent accounts) and `phase3_target` (total
-  harvested accounts, `state='harvested'` including downloaded/archived rows,
-  below target → copy consistent accounts to Phase 3 jobs for the shortfall
-  minus active copied jobs, with `max_attempts=1`; failed jobs are not retried
-  automatically, though a later deficit may copy different eligible accounts).
+  jobs that will produce consistent accounts) and `phase3_target`
+  (`pending_download`, meaning `state='succeeded' AND downloaded_at IS NULL`,
+  plus active copied Phase 3 jobs `state IN ('queued','assigned','running')`
+  with `roblox_account_id IS NOT NULL`; when below target → copy consistent
+  accounts to Phase 3 jobs for the shortfall with `max_attempts=1`; failed and
+  canceled jobs are not retried automatically, though a later deficit may copy
+  different eligible accounts).
   A threshold of `0` disables that rule before any external call or job insert.
   While `phase3.queue_state.paused` is true (or that singleton row is missing)
   none of the three rules acts, and no rule ever resumes the queue; only an
@@ -238,7 +243,10 @@ Rules:
   return to `queued` on the same `attempt_number`; the next assignment is the
   next attempt, and once `max_attempts` is reached the job becomes `failed`.
   The runner's `active_slots` resets, and on server start every stored runner
-  is disconnected and active attempts are requeued the same way.
+  is disconnected and active attempts are requeued the same way. Queued jobs
+  pinned to a disconnected runner have `requested_runner_id` cleared on
+  disconnect, on server start, and by the reaper so another connected runner
+  can lease them and automation reservations do not stay stale.
 - `Lease` fills each runner up to its own `slot_limit`; an idle, less-loaded
   or stale connected runner does not hold back another runner asking for work.
   When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;

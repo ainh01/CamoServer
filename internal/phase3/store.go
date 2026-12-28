@@ -23,6 +23,11 @@ import (
 const MaxImportAccounts = 100000
 const MaxRunnerProxies = 100000
 
+const (
+	pendingDownloadPredicate = `state='succeeded' AND downloaded_at IS NULL`
+	activeCopiedPredicate    = `state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`
+)
+
 func ParseRunnerProxies(text string) ([]string, error) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
@@ -67,6 +72,9 @@ func NewStore(db *pgxpool.Pool) (*Store, error) {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET requested_runner_id=NULL WHERE state='queued' AND requested_runner_id IS NOT NULL`); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE phase3.runner_config_operations SET status='failed',error='server restarted while configuration update was pending',completed_at=now() WHERE status='pending'`); err != nil {
@@ -257,6 +265,9 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 		if _, err = tx.Exec(ctx, `UPDATE phase3.runner_config_operations SET status='failed',error='runner disconnected before configuration confirmation',completed_at=now() WHERE runner_id=$1 AND status='pending'`, id); err != nil {
 			return
 		}
+		if _, err = tx.Exec(ctx, `UPDATE phase3.jobs SET requested_runner_id=NULL WHERE state='queued' AND requested_runner_id=$1`, id); err != nil {
+			return
+		}
 		if tx.Commit(ctx) == nil {
 			s.publish(id, "runtime")
 		}
@@ -269,6 +280,9 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	if err = requeueActiveJobs(ctx, tx, &id, nil, "runner_disconnected", "runner disconnected; job requeued"); err != nil {
+		return
+	}
+	if _, err = tx.Exec(ctx, `UPDATE phase3.jobs SET requested_runner_id=NULL WHERE state='queued' AND requested_runner_id=$1`, id); err != nil {
 		return
 	}
 	if tx.Commit(ctx) == nil {
@@ -821,6 +835,9 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 			}
 		}
 	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs j SET requested_runner_id=NULL FROM phase3.runners r WHERE j.requested_runner_id=r.id AND j.state='queued' AND NOT r.connected`); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -1007,13 +1024,13 @@ func (s *Store) EnsureHarvestedTarget(ctx context.Context) (int, error) {
 	if err := healCopiedAccounts(ctx, tx); err != nil {
 		return 0, err
 	}
-	var harvested, inflight int
+	var pending, inflight int
 	if err := tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM roblox_accounts WHERE state='harvested'),
-		(SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL)`).Scan(&harvested, &inflight); err != nil {
+		(SELECT count(*) FROM phase3.jobs WHERE `+pendingDownloadPredicate+`),
+		(SELECT count(*) FROM phase3.jobs WHERE `+activeCopiedPredicate+`)`).Scan(&pending, &inflight); err != nil {
 		return 0, err
 	}
-	shortfall := target - harvested - inflight
+	shortfall := target - pending - inflight
 	if shortfall <= 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err
@@ -1111,7 +1128,7 @@ func (s *Store) Summary(ctx context.Context) (map[string]int, error) {
 	}
 	rows.Close()
 	var pending int
-	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state='succeeded' AND downloaded_at IS NULL`).Scan(&pending); err != nil {
+	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE `+pendingDownloadPredicate).Scan(&pending); err != nil {
 		return nil, err
 	}
 	out["pending_download"] = pending

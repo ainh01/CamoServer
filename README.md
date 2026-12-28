@@ -141,7 +141,9 @@ everyday workflow without using the API directly:
   shows 100 per page, filters by state and text, paginates, cancels, retries a
   failed job, deletes a finished job, has **Clean done jobs** for all
   succeeded, failed and canceled history, and exports the succeeded accounts
-  in the `accounts.txt` format. The
+  in the `accounts.txt` format. Downloading marks those jobs downloaded and
+  lowers the pending-download target, so the next automation tick may copy
+  replacements while consistent accounts remain. The
   **Finish acc** checkbox (off by default) makes the admin runner verify the
   client login, run its local cookie bypass, change the password and fetch the
   real username before reporting the rotated cookie. A normal job succeeds on
@@ -151,10 +153,13 @@ everyday workflow without using the API directly:
   register themselves with their number of worker sessions. The server knows
   nothing about IP addresses; each machine rotates its own VPN. See
   [`docs/phase3.md`](docs/phase3.md).
-- **Master Board** shows Mailedu balance, Google available, Phase 2 consistent
-  and total Phase 3 harvested counts, the Phase 3 queue toggle, runner lists and
-  the three automation thresholds. The server evaluates these thresholds every
-  15 seconds; setting a threshold to 0 disables that rule.
+- **Master Board** shows Mailedu balance, Google mail, Acc Phase 2 and Acc
+  phase 3 (succeeded, not yet downloaded) counts, the Phase 3 queue toggle,
+  runner lists and the three automation thresholds. Runner rows show only the
+  name, a round connected light, ready/maintenance, proxy count and **Edit**,
+  sorted ready before maintenance, connected before disconnected, then by name.
+  The server evaluates these thresholds every 15 seconds; setting a threshold
+  to 0 disables that rule.
 - **Import** remains an add-only JSON path for smaller imports; Roblox import
   can mark rows as harvested or consistent.
 - **Download** links to the Runner and Bypass cookie apps and their guides. Each
@@ -199,19 +204,19 @@ ticks or concurrent server requests cannot duplicate work:
   server creates `phase1_phase2_harvest` jobs for the shortfall, subtracting
   queued, assigned and running jobs that will produce consistent accounts. `0`
   disables this rule.
-- `phase3_target` — when total Phase 3 succeeded accounts
-  (`roblox_accounts.state='harvested'`, including downloaded/archived rows) are
-  below the threshold, the server copies consistent accounts to Phase 3 jobs for
-  the shortfall with `max_attempts=1`, subtracting queued, assigned and running
-  copied Phase 3 jobs. Failed and canceled jobs are never retried or requeued
-  automatically, and downloaded rows still count toward the target. `0`
-  disables this rule.
+- `phase3_target` — counts Phase 3 jobs that are `state='succeeded' AND
+  downloaded_at IS NULL` (`pending_download`) plus active copied Phase 3 jobs
+  (`state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).
+  When that total is below the threshold, the server copies consistent accounts
+  to Phase 3 jobs for the shortfall with `max_attempts=1`. Failed and canceled
+  jobs are never retried or requeued automatically. `0` disables this rule.
 
-The Phase 3 Master Board card shows `harvested_total` (all `state='harvested'`
-rows, including downloaded/archived ones) as its main figure and reports the
-live non-deleted `harvested` bin separately (`Trong kho`). Its meta line also
-shows `pending_download` (succeeded, not yet exported jobs) and failed/canceled
-job counts; these counter meanings do not change on download.
+The Phase 3 Master Board card shows `pending_download` (succeeded jobs not yet
+downloaded) as its main figure and reports the live non-deleted `harvested` bin
+separately (`Trong kho`) plus failed/canceled job counts. The
+summary API still exposes archive-inclusive counters such as `harvested_total`
+and `phase2_bin`, but the card and `phase3_target` use pending-download work, not
+the whole archive.
 
 When `phase3.queue_state.paused` is true (or that singleton row is missing),
 none of the three rules acts: no Google profile/buy call, no Phase 2 job and no
@@ -223,9 +228,10 @@ and no rule ever resumes the queue; only an explicit **Resume** changes it.
 **Download** (`GET /api/v3/jobs/export`, also triggered by **Download** in the
 UI) exports only `succeeded` jobs with `downloaded_at IS NULL`, marks them
 downloaded, and archives their harvested rows in one transaction, so they leave
-the live/pending bin and are never exported again. Archived harvested rows still
-count toward `phase3_target`, so downloading alone never triggers replacement
-copies.
+the live/pending bin and are never exported again. Downloaded jobs no longer
+count toward `phase3_target`; the next automation tick may copy replacement
+Phase 3 jobs from eligible consistent accounts while the pending plus active
+count stays below the target.
 
 ### Phase 3 runner live sync
 
@@ -543,9 +549,13 @@ error, so the runner discards its stored copy instead of retrying it.
 
 Manual assignment uses `requested_runner_id` on job creation. A job with a
 requested runner is only offered to that runner. Phase 2 jobs always request
-the runner that owns the browser session. Automatic jobs are shared evenly:
-a runner that is ahead of the least-loaded connected runner with free capacity
-does not lease another automatic job, so runners keep similar active loads.
+the runner that owns the browser session. When a runner disconnects, is reset
+on server start, or the reaper finds a queued job still pinned to a
+disconnected runner, the server clears `requested_runner_id` so the job returns
+to the shared queue instead of staying stranded. Automatic jobs are shared
+evenly: a runner that is ahead of the least-loaded connected runner with free
+capacity does not lease another automatic job, so runners keep similar active
+loads.
 
 A runner leases work only after it has registered and is connected, while
 `active_slots < slot_limit`. A runner reports its configured maximum concurrent

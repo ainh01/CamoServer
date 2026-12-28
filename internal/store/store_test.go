@@ -105,6 +105,12 @@ func TestOpenMarksStoredRunnersDisconnected(t *testing.T) {
 	if err := st.RunnerHello(ctx, id, "stale", "windows", "0.1.0", 1, []string{"headless"}); err != nil {
 		t.Fatal(err)
 	}
+	account := googleAccount(t, st, "startup-pin@example.test")
+	proxy(t, st, "startup-pin.test")
+	job, err := st.CreateJob(ctx, domain.Job{Type: "phase1", RequestedRunnerID: &id, GoogleAccountID: &account.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var schema string
 	if err := st.DB.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
@@ -128,6 +134,13 @@ func TestOpenMarksStoredRunnersDisconnected(t *testing.T) {
 	}
 	if connected {
 		t.Fatal("a runner stored as connected before restart stayed connected")
+	}
+	var requested *uuid.UUID
+	if err := reopened.DB.QueryRow(ctx, `SELECT requested_runner_id FROM jobs WHERE id=$1`, job.ID).Scan(&requested); err != nil {
+		t.Fatal(err)
+	}
+	if requested != nil {
+		t.Fatal("a queued job stayed pinned to a runner disconnected by restart")
 	}
 }
 
@@ -821,5 +834,73 @@ func TestRequestedRunnerAssignment(t *testing.T) {
 	assignment, err := st.Lease(ctx, secondRunner)
 	if err != nil || assignment.Job.ID != job.ID {
 		t.Fatalf("requested runner did not receive its job: %#v %v", assignment, err)
+	}
+}
+
+func TestDisconnectReleasesQueuedRequestedRunnerPin(t *testing.T) {
+	ctx := context.Background()
+	st := database(t)
+	firstRunner, secondRunner := uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{firstRunner, secondRunner} {
+		if err := st.RunnerHello(ctx, id, id.String(), "windows", "dev", 1, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	account := googleAccount(t, st, "disconnect-pin@example.test")
+	proxy(t, st, "disconnect-pin.test")
+	job, err := st.CreateJob(ctx, domain.Job{Type: "phase1", RequestedRunnerID: &firstRunner, GoogleAccountID: &account.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RunnerDisconnected(ctx, firstRunner)
+	var requested *uuid.UUID
+	if err := st.DB.QueryRow(ctx, `SELECT requested_runner_id FROM jobs WHERE id=$1`, job.ID).Scan(&requested); err != nil {
+		t.Fatal(err)
+	}
+	if requested != nil {
+		t.Fatalf("queued job stayed pinned to disconnected runner %s", *requested)
+	}
+	assignment, err := st.Lease(ctx, secondRunner)
+	if err != nil || assignment.Job.ID != job.ID {
+		t.Fatalf("released job was not leased by a connected runner: %#v %v", assignment, err)
+	}
+}
+
+func TestReapReleasesRequeuedDisconnectedRequestedRunnerPin(t *testing.T) {
+	ctx := context.Background()
+	st := database(t)
+	firstRunner, secondRunner := uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{firstRunner, secondRunner} {
+		if err := st.RunnerHello(ctx, id, id.String(), "windows", "dev", 1, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	account := googleAccount(t, st, "reap-pin@example.test")
+	proxy(t, st, "reap-pin.test")
+	job, err := st.CreateJob(ctx, domain.Job{Type: "phase1", RequestedRunnerID: &firstRunner, GoogleAccountID: &account.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignment, err := st.Lease(ctx, firstRunner); err != nil || assignment.Job.ID != job.ID {
+		t.Fatalf("requested runner did not lease its job: %#v %v", assignment, err)
+	}
+	st.RunnerDisconnected(ctx, firstRunner)
+	if _, err := st.DB.Exec(ctx, `UPDATE jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=$1`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReapExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var requested *uuid.UUID
+	if err := st.DB.QueryRow(ctx, `SELECT state,requested_runner_id FROM jobs WHERE id=$1`, job.ID).Scan(&state, &requested); err != nil {
+		t.Fatal(err)
+	}
+	if state != "queued" || requested != nil {
+		t.Fatalf("reaper left state=%s requested_runner_id=%v", state, requested)
+	}
+	assignment, err := st.Lease(ctx, secondRunner)
+	if err != nil || assignment.Job.ID != job.ID {
+		t.Fatalf("requeued job was not leased by a connected runner: %#v %v", assignment, err)
 	}
 }

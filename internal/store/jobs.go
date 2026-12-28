@@ -486,7 +486,11 @@ func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version
 }
 
 func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
-	_, _ = s.DB.Exec(ctx, `UPDATE runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
+	_, _ = s.DB.Exec(ctx, `WITH disconnected AS (
+		UPDATE runners SET connected=false,last_seen_at=now() WHERE id=$1 RETURNING id
+	)
+	UPDATE jobs SET requested_runner_id=NULL
+	WHERE state='queued' AND requested_runner_id IN (SELECT id FROM disconnected)`, id)
 }
 
 func (s *Store) ClearDisconnectedRunners(ctx context.Context) (int64, error) {
@@ -812,6 +816,9 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE jobs j SET requested_runner_id=NULL FROM runners r WHERE j.requested_runner_id=r.id AND j.state='queued' AND NOT r.connected`); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

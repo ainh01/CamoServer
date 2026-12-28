@@ -81,7 +81,7 @@
         const select = $("p3-runner");
         const current = select.value;
         select.replaceChildren(el("option", { value: "", text: "Automatic (any runner)" }));
-        for (const runner of p3.runners) {
+        for (const runner of sortPhase3Runners(p3.runners)) {
             select.appendChild(
                 el("option", {
                     value: runner.id,
@@ -152,36 +152,11 @@
     }
 
     function p3RenderRunners() {
-        const body = $("p3-runners-body");
-        body.replaceChildren();
-        if (!p3.runners.length) {
-            body.appendChild(emptyRow(6, "No Phase 3 runner connected yet."));
-            return;
-        }
-        const sorted = [...p3.runners].sort((a, b) => Number(b.connected) - Number(a.connected));
-        for (const runner of sorted) {
-            body.appendChild(
-                el("tr", null, [
-                    el("td", null, [
-                        el("div", { text: runner.name }),
-                        el("div", { class: "mono muted", text: runner.id }),
-                    ]),
-                    el("td", null, [
-                        stateBadge(runner.connected ? "connected" : "disconnected"),
-                        el("span", {
-                            class: `badge ${runner.state === "maintenance" ? "bad" : "ok"}`,
-                            text: runner.state === "maintenance" ? "Bảo trì" : "Sẵn sàng",
-                        }),
-                    ]),
-                    el("td", { text: `${runner.active_slots || 0} of ${runner.slot_limit || 1}` }),
-                    el("td", {
-                        text: `${Math.round(runner.cpu_percent || 0)}% / ${Math.round(runner.memory_percent || 0)}%`,
-                    }),
-                    el("td", { text: fmtTime(runner.last_seen_at) }),
-                    el("td", { text: `${Number(runner.proxy_count || 0).toLocaleString()} proxy` }),
-                ])
-            );
-        }
+        renderPhase3RunnerList($("p3-runners-body"), p3.runners, "No Phase 3 runner connected yet.", (runner) => {
+            if (typeof window.openPhase3RunnerEditor === "function") {
+                window.openPhase3RunnerEditor(runner);
+            }
+        });
     }
 
     function p3RenderDetail() {
@@ -471,7 +446,7 @@
                 return;
             }
             saveTextFile("phase3-succeeded.txt", text);
-            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and stay counted toward the Phase 3 target.`);
+            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and no longer count toward the Phase 3 target, so replacement jobs may be copied.`);
         } catch (error) {
             toast(error.message, true);
         } finally {
@@ -516,6 +491,9 @@
     });
     window.addEventListener("hashchange", () => {
         if (location.hash === "#phase3") p3Load();
+    });
+    window.addEventListener("phase3-runner-updated", () => {
+        if (p3Visible()) p3Load();
     });
     if (location.hash === "#phase3") p3Load();
     setInterval(() => {

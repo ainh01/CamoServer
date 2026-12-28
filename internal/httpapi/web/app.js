@@ -149,6 +149,68 @@ function stateBadge(value) {
     return el("span", { class: `badge ${tone}`, text: label });
 }
 
+function sortPhase3Runners(runners) {
+    return [...runners].sort((a, b) => {
+        const maintenanceA = a.state === "maintenance" ? 1 : 0;
+        const maintenanceB = b.state === "maintenance" ? 1 : 0;
+        if (maintenanceA !== maintenanceB) return maintenanceA - maintenanceB;
+        const connected = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
+        if (connected) return connected;
+        const name = String(a.name || "").localeCompare(String(b.name || ""), undefined, {
+            numeric: true,
+            sensitivity: "base",
+        });
+        if (name) return name;
+        return String(a.id || "").localeCompare(String(b.id || ""));
+    });
+}
+
+function phase3RunnerRow(runner, onEdit) {
+    const connected = Boolean(runner.connected);
+    const maintenance = runner.state === "maintenance";
+    const connection = connected ? "Đã kết nối" : "Chưa kết nối";
+    const actions = [
+        el("span", {
+            class: `mb-runner-light ${connected ? "is-on" : "is-off"}`,
+            role: "img",
+            "aria-label": connection,
+            title: connection,
+        }),
+        el("span", {
+            class: `badge ${maintenance ? "bad" : "ok"}`,
+            text: maintenance ? "Bảo trì" : "Sẵn sàng",
+        }),
+        el("span", {
+            class: "mb-runner-proxy",
+            text: `${Number(runner.proxy_count || 0).toLocaleString()} proxy`,
+        }),
+    ];
+    if (typeof onEdit === "function") {
+        actions.push(el("button", {
+            class: "btn secondary small",
+            type: "button",
+            text: "Edit",
+            onclick: () => onEdit(runner),
+        }));
+    }
+    return el("div", { class: "mb-runner-row" }, [
+        el("div", { class: "mb-runner-name", text: runner.name || runner.id || "—", title: runner.name || "" }),
+        el("div", { class: "mb-runner-actions" }, actions),
+    ]);
+}
+
+function renderPhase3RunnerList(list, runners, emptyText, onEdit) {
+    if (!list) return;
+    list.replaceChildren();
+    if (!runners || !runners.length) {
+        list.appendChild(el("div", { class: "mb-runner-empty", text: emptyText }));
+        return;
+    }
+    for (const runner of sortPhase3Runners(runners)) {
+        list.appendChild(phase3RunnerRow(runner, onEdit));
+    }
+}
+
 function emptyRow(colspan, text) {
     return el("tr", null, el("td", { colspan: String(colspan), class: "empty", text }));
 }

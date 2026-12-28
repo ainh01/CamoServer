@@ -108,8 +108,18 @@ func (s *Store) migrate(ctx context.Context) error {
 func (s *Store) Close() { s.DB.Close() }
 
 func (s *Store) ResetConnections(ctx context.Context) error {
-	_, err := s.DB.Exec(ctx, `UPDATE runners SET connected=false WHERE connected`)
-	return err
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE runners SET connected=false WHERE connected`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE jobs SET requested_runner_id=NULL WHERE state='queued' AND requested_runner_id IS NOT NULL`); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func RunnerRegistration(id uuid.UUID, name, os string, slots int) (string, error) {

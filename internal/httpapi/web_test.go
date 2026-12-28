@@ -54,26 +54,43 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 	}
 	html := read("/")
 	for _, want := range []string{
+		"Google mail",
+		"Acc Phase 2",
+		"Acc phase 3",
+		"Tự mua ở ngưỡng:",
+		"Tự reg ở ngưỡng:",
+		"Tự copy ở ngưỡng:",
 		"state=available",
 		"state=persistent",
-		"state=harvested",
+		"downloaded_at IS NULL",
 		"0 = tắt",
 		"Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động",
-		"gồm đã tải",
 		"Trong kho:",
 		"không tự retry job lỗi",
+		"không còn tính vào mục tiêu Phase 3",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)
 		}
 	}
+	for _, forbidden := range []string{"Lưu trữ:", "gồm đã tải", "Mục tiêu Phase 3 tổng"} {
+		if strings.Contains(html, forbidden) {
+			t.Errorf("index.html still contains stale archive/target wording %q", forbidden)
+		}
+	}
+	if dialogAt, mainEnd := strings.Index(html, `id="mb-runner-dialog"`), strings.Index(html, "</main>"); dialogAt < 0 || mainEnd < 0 || dialogAt < mainEnd {
+		t.Error("runner editor dialog must live outside the hidden page sections so Phase 3 can open it")
+	}
 	masterboard := read("/masterboard.js")
-	if !strings.Contains(masterboard, "roblox.phase2_bin") || strings.Contains(masterboard, "roblox.archived") {
-		t.Error("masterboard.js must count archived Phase 2 accounts with roblox.phase2_bin")
+	if !strings.Contains(masterboard, "phase3.pending_download") || strings.Contains(masterboard, "roblox.harvested_total") || strings.Contains(masterboard, "roblox.phase2_bin") {
+		t.Error("masterboard.js must use phase3.pending_download for Phase 3 and keep archived counters out of the cards")
 	}
 	for name, body := range map[string]string{"masterboard.js": masterboard, "phase3.js": read("/phase3.js")} {
-		if !strings.Contains(body, "downloaded accounts left the pending bin") {
-			t.Errorf("%s download wording must say downloaded accounts left the pending bin", name)
+		if !strings.Contains(body, "downloaded accounts left the pending bin") || !strings.Contains(body, "no longer count toward the Phase 3 target") {
+			t.Errorf("%s download wording must explain that downloaded accounts leave the pending target", name)
 		}
+	}
+	if !strings.Contains(read("/app.js"), "sortPhase3Runners") {
+		t.Error("app.js is missing the shared Phase 3 runner sort helper")
 	}
 }

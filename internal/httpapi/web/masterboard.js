@@ -355,6 +355,7 @@
                     renderEditorConflict();
                     closeRunnerEditor();
                     loadBoard();
+                    window.dispatchEvent(new CustomEvent("phase3-runner-updated"));
                     toast(`Đã lưu runner ${savedName}.`);
                     return;
                 }
@@ -489,6 +490,10 @@
     }
 
     function renderRunners(listId, runners, emptyText) {
+        if (listId === "mb-runners-phase3") {
+            renderPhase3RunnerList($(listId), runners, emptyText, openRunnerEditor);
+            return;
+        }
         const list = $(listId);
         if (!list) return;
         list.replaceChildren();
@@ -497,41 +502,12 @@
             return;
         }
         for (const runner of sortedRunners(runners)) {
-            const actions = [stateBadge(runner.connected ? "connected" : "disconnected")];
-            if (listId === "mb-runners-phase3") {
-                const maintenance = runner.state === "maintenance";
-                actions.push(el("span", {
-                    class: `badge ${maintenance ? "bad" : "ok"}`,
-                    text: maintenance ? "Bảo trì" : "Sẵn sàng",
-                }));
-                const limit = Number(runner.slot_limit ?? runner.workers ?? 1);
-                const active = Number(runner.active_slots || 0);
-                actions.push(el("span", {
-                    class: "badge",
-                    text: `${active} / ${limit} jobs`,
-                    title: `Active jobs: ${active} · Worker limit: ${limit}`,
-                }));
-                actions.push(el("span", {
-                    class: "badge",
-                    text: `${Number(runner.proxy_count || 0).toLocaleString()} proxy`,
-                }));
-                const sync = runner.sync || {};
-                if (sync.status === "pending") {
-                    actions.push(el("span", { class: "badge", text: "Applying on Admin…" }));
-                } else if (sync.status === "failed" && sync.error) {
-                    actions.push(el("span", { class: "badge bad", text: "Sync error", title: sync.error }));
-                }
-                actions.push(el("button", {
-                    class: "btn secondary small",
-                    type: "button",
-                    text: "Edit",
-                    onclick: () => openRunnerEditor(runner),
-                }));
-            }
             list.appendChild(
                 el("div", { class: "mb-runner-row" }, [
                     el("div", { class: "mb-runner-name", text: runner.name || runner.id || "—", title: runner.name || "" }),
-                    el("div", { class: "mb-runner-actions" }, actions),
+                    el("div", { class: "mb-runner-actions" }, [
+                        stateBadge(runner.connected ? "connected" : "disconnected"),
+                    ]),
                 ])
             );
         }
@@ -539,21 +515,16 @@
 
     function renderBin(google, roblox, phase3) {
         const googleEl = $("mb-google-bin");
-        const googleMeta = $("mb-google-meta");
         const phase2El = $("mb-phase2-bin");
-        const phase2Meta = $("mb-phase2-meta");
         const phase3El = $("mb-phase3-bin");
         const phase3Meta = $("mb-phase3-meta");
         if (googleEl) googleEl.textContent = Number(google.available || 0).toLocaleString();
-        if (googleMeta) googleMeta.textContent = `Lưu trữ: ${Number(google.archived || 0).toLocaleString()}`;
         if (phase2El) phase2El.textContent = Number(roblox.persistent || 0).toLocaleString();
-        if (phase2Meta) phase2Meta.textContent = `Lưu trữ: ${Number(roblox.phase2_bin || 0).toLocaleString()}`;
-        if (phase3El) phase3El.textContent = Number(roblox.harvested_total || 0).toLocaleString();
+        if (phase3El) phase3El.textContent = Number(phase3.pending_download || 0).toLocaleString();
         if (phase3Meta) {
             const liveBin = Number(roblox.harvested || 0).toLocaleString();
-            const pending = Number(phase3.pending_download || 0).toLocaleString();
             const failed = (Number(phase3.failed || 0) + Number(phase3.canceled || 0)).toLocaleString();
-            phase3Meta.textContent = `Trong kho: ${liveBin} · Chưa tải: ${pending} · Lỗi/Hủy: ${failed}`;
+            phase3Meta.textContent = `Trong kho: ${liveBin} · Lỗi/Hủy: ${failed}`;
         }
     }
 
@@ -614,7 +585,7 @@
                 return;
             }
             saveTextFile("phase3-succeeded.txt", text);
-            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and stay counted toward the Phase 3 target.`);
+            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and no longer count toward the Phase 3 target, so replacement jobs may be copied.`);
         } catch (error) {
             toast(error.message, true);
         } finally {
@@ -656,6 +627,7 @@
         if (location.hash === "#masterboard") loadBoard();
     });
     if (location.hash === "#masterboard") loadBoard();
+    window.openPhase3RunnerEditor = openRunnerEditor;
     connectRunnerEvents();
     scheduleRefresh();
 })();

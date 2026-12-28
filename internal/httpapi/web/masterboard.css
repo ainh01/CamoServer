@@ -172,6 +172,29 @@
     flex: none;
 }
 
+.mb-runner-light {
+    width: 10px;
+    height: 10px;
+    flex: none;
+    border-radius: 50%;
+}
+
+.mb-runner-light.is-on {
+    background: var(--green);
+    box-shadow: 0 0 0 2px var(--green-bg);
+}
+
+.mb-runner-light.is-off {
+    background: var(--red);
+    box-shadow: 0 0 0 2px var(--red-bg);
+}
+
+.mb-runner-proxy {
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
 .mb-runner-row + .mb-runner-row {
     border-top: 1px solid var(--line);
 }

@@ -889,8 +889,19 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 		t.Fatalf("machine-a active_slots=%d err=%v, want 1", active, err)
 	}
 
+	pinnedRestartID := uuid.New()
+	if _, err := env.store.DB.Exec(ctx, `
+		INSERT INTO phase3.jobs (id, state, requested_runner_id, payload, cookie_hash, max_attempts)
+		VALUES ($1, 'queued', $2, '{"username":"restart","password":"p","cookie":"restart_pin_cookie"}', $3, 1)`,
+		pinnedRestartID, runnerA, "restart-pin-"+pinnedRestartID.String()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := phase3.NewStore(env.store.DB); err != nil {
 		t.Fatal(err)
+	}
+	var restartPin *uuid.UUID
+	if err := env.store.DB.QueryRow(ctx, `SELECT requested_runner_id FROM phase3.jobs WHERE id=$1`, pinnedRestartID).Scan(&restartPin); err != nil || restartPin != nil {
+		t.Fatalf("restart should release queued runner pin=%v err=%v", restartPin, err)
 	}
 	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/runners", nil)
 	if code != http.StatusOK || !strings.Contains(body, `"connected":false`) || strings.Contains(body, `"connected":true`) {
@@ -996,6 +1007,61 @@ func TestPhase3DisconnectRequeuesImmediately(t *testing.T) {
 	}
 	if job = p3Job(t, env, msg.JobID.String()); job["state"] != "succeeded" {
 		t.Fatalf("late success should finish the requeued job: %#v", job)
+	}
+}
+
+func TestPhase3DisconnectedRunnerReleasesQueuedPins(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	offlineConn, offlineID := p3Dial(t, env.phaseURL, "/api/v3/ws", "offline", 1)
+	onlineConn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "online", 2)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "u:p:cookie_pin_one", "max_attempts": 1, "runner_id": offlineID.String(),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create pinned job: %d %s", code, body)
+	}
+	var firstID uuid.UUID
+	if err := env.store.DB.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE payload->>'cookie'='cookie_pin_one'`).Scan(&firstID); err != nil {
+		t.Fatal(err)
+	}
+	offlineConn.Close()
+	waitPhase3RunnerDisconnected(t, env, offlineID)
+	var requested *uuid.UUID
+	if err := env.store.DB.QueryRow(ctx, `SELECT requested_runner_id FROM phase3.jobs WHERE id=$1`, firstID).Scan(&requested); err != nil {
+		t.Fatal(err)
+	}
+	if requested != nil {
+		t.Fatalf("disconnect left queued job pinned to %s", *requested)
+	}
+	if msg := p3Ready(t, onlineConn); msg.Type != "job.assign" || msg.JobID != firstID {
+		t.Fatalf("connected runner did not lease released job: %#v", msg)
+	}
+
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{
+		"text": "u:p:cookie_pin_two", "max_attempts": 1, "runner_id": offlineID.String(),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create stale pinned job: %d %s", code, body)
+	}
+	var secondID uuid.UUID
+	if err := env.store.DB.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE payload->>'cookie'='cookie_pin_two'`).Scan(&secondID); err != nil {
+		t.Fatal(err)
+	}
+	if msg := p3Ready(t, onlineConn); msg.Type != "runner.idle" {
+		t.Fatalf("pinned job leaked before reaper release: %#v", msg)
+	}
+	if err := env.store.ReapExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT requested_runner_id FROM phase3.jobs WHERE id=$1`, secondID).Scan(&requested); err != nil {
+		t.Fatal(err)
+	}
+	if requested != nil {
+		t.Fatalf("reaper left queued job pinned to %s", *requested)
+	}
+	if msg := p3Ready(t, onlineConn); msg.Type != "job.assign" || msg.JobID != secondID {
+		t.Fatalf("connected runner did not lease reaped job: %#v", msg)
 	}
 }
 
