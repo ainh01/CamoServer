@@ -26,6 +26,10 @@ type runnerHello struct {
 	AppVersion   string   `json:"app_version"`
 	SlotLimit    int      `json:"slot_limit"`
 	Capabilities []string `json:"capabilities"`
+	// ActiveAttemptIDs is sent by runners that keep running their in-flight
+	// jobs across a WebSocket drop. nil = legacy runner (forgets jobs on
+	// reconnect); non-nil = exact set of attempts the runner still holds.
+	ActiveAttemptIDs []string `json:"active_attempt_ids"`
 }
 
 type heartbeat struct {

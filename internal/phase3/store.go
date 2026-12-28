@@ -48,7 +48,7 @@ func NewStore(db *pgxpool.Pool) (*Store, error) {
 	defer tx.Rollback(ctx)
 	// No WebSocket survives a process restart: every stored connection is
 	// stale, and the work it held must be queued again immediately.
-	if err := requeueActiveJobs(ctx, tx, nil, "server_restarted", "server restarted; attempt requeued"); err != nil {
+	if err := requeueActiveJobs(ctx, tx, nil, nil, "server_restarted", "server restarted; attempt requeued"); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
@@ -148,7 +148,23 @@ func cookieLabelUID(raw []byte) string {
 
 // ---------------------------------------------------------------- runner protocol
 
+func hasCapability(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error {
+	return s.RunnerHelloResume(ctx, id, name, os, version, slots, capabilities, nil)
+}
+
+// RunnerHelloResume registers a runner. When activeAttemptIDs is non-nil the
+// runner still owns those in-flight attempts (it only lost its WebSocket and
+// kept its workers running), so only attempts it no longer holds are requeued.
+func (s *Store) RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string) error {
 	name, err := store.RunnerRegistration(id, name, os, slots)
 	if err != nil {
 		return err
@@ -156,18 +172,32 @@ func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version
 	if capabilities == nil {
 		capabilities = []string{}
 	}
+	keep := []uuid.UUID(nil)
+	if activeAttemptIDs != nil {
+		keep = []uuid.UUID{}
+		for _, raw := range activeAttemptIDs {
+			if u, parseErr := uuid.Parse(raw); parseErr == nil {
+				keep = append(keep, u)
+			}
+		}
+	}
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	// A reconnecting runner has forgotten its previous in-memory attempts.
-	// Requeue them before registering the new connection so no stale lease or
-	// slot survives a dropped/replaced WebSocket.
-	if err := requeueActiveJobs(ctx, tx, &id, "runner_reconnected", "runner reconnected; stale attempt requeued"); err != nil {
+	// Legacy runners forget in-memory attempts on reconnect: requeue everything
+	// they held. Resume-capable runners pass the exact attempt IDs they kept.
+	if err := requeueActiveJobs(ctx, tx, &id, keep, "runner_reconnected", "runner reconnected; stale attempt requeued"); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected,active_slots) VALUES($1,$2,$3,$4,$5,$6,true,0) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,active_slots=0,last_seen_at=now()`, id, name, os, version, slots, capabilities); err != nil {
+	active := 0
+	if keep != nil {
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE runner_id=$1 AND state IN ('assigned','running')`, id).Scan(&active); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected,active_slots,last_seen_at) VALUES($1,$2,$3,$4,$5,$6,true,$7,now()) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,active_slots=$7,last_seen_at=now()`, id, name, os, version, slots, capabilities, active); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -179,10 +209,35 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	defer tx.Rollback(ctx)
+	var capabilities []string
+	err = tx.QueryRow(ctx, `SELECT capabilities FROM phase3.runners WHERE id=$1 FOR UPDATE`, id).Scan(&capabilities)
+	if errors.Is(err, pgx.ErrNoRows) {
+		_ = tx.Commit(ctx)
+		return
+	}
+	if err != nil {
+		return
+	}
+	if hasCapability(capabilities, "resume_jobs") {
+		// The admin keeps its workers, claims and active map across a socket
+		// drop and reconnects within seconds reporting the same attempt IDs.
+		// Do not fail/requeue attempts with max_attempts=1 on a mere TCP drop;
+		// keep slots owned by the runner until lease expiry or hello resume.
+		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
+		if err != nil {
+			return
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) SELECT id,active_attempt_id,'warning','connection','runner WebSocket dropped; attempt kept for resume',$1::jsonb FROM phase3.jobs WHERE runner_id=$2 AND state IN ('assigned','running') AND active_attempt_id IS NOT NULL`, map[string]any{"reason": "runner_disconnected"}, id)
+		if err != nil {
+			return
+		}
+		_ = tx.Commit(ctx)
+		return
+	}
 	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0,last_seen_at=now() WHERE id=$1`, id); err != nil {
 		return
 	}
-	if err = requeueActiveJobs(ctx, tx, &id, "runner_disconnected", "runner disconnected; job requeued"); err != nil {
+	if err = requeueActiveJobs(ctx, tx, &id, nil, "runner_disconnected", "runner disconnected; job requeued"); err != nil {
 		return
 	}
 	_ = tx.Commit(ctx)
@@ -192,12 +247,16 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 // runners when runnerID is nil). The attempt that was in flight stays counted,
 // so a runner that keeps dropping connections exhausts max_attempts instead of
 // looping forever on attempt 1.
-func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, errorCode, errorMessage string) error {
+func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, keepAttemptIDs []uuid.UUID, errorCode, errorMessage string) error {
 	query := `SELECT id,active_attempt_id,cancel_requested,roblox_account_id,attempt_number,max_attempts FROM phase3.jobs WHERE state IN ('assigned','running')`
 	args := []any{}
 	if runnerID != nil {
 		query += ` AND runner_id=$1`
 		args = append(args, *runnerID)
+	}
+	if keepAttemptIDs != nil {
+		query += ` AND (active_attempt_id IS NULL OR NOT (active_attempt_id = ANY($` + fmt.Sprint(len(args)+1) + `)))`
+		args = append(args, keepAttemptIDs)
 	}
 	query += ` ORDER BY created_at,id FOR UPDATE`
 	rows, err := tx.Query(ctx, query, args...)
@@ -263,7 +322,9 @@ func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, erro
 			}
 		}
 	}
-	if runnerID != nil {
+	if runnerID != nil && keepAttemptIDs != nil {
+		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=(SELECT count(*) FROM phase3.jobs WHERE runner_id=$1 AND state IN ('assigned','running')) WHERE id=$1`, *runnerID)
+	} else if runnerID != nil {
 		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=0 WHERE id=$1`, *runnerID)
 	} else {
 		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=0`)
@@ -341,7 +402,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 		return store.Assignment{}, ErrNoJob
 	}
 	attempt := uuid.New()
-	job, err := scanJob(tx.QueryRow(ctx, `UPDATE phase3.jobs SET state='assigned',runner_id=$2,attempt_number=attempt_number+1,active_attempt_id=$3,lease_expires_at=now()+interval '2 minutes',started_at=COALESCE(started_at,now()),cancel_requested=false,error_code='',error_message='' WHERE id=$1 RETURNING `+jobColumns, jobID, runnerID, attempt))
+	job, err := scanJob(tx.QueryRow(ctx, `UPDATE phase3.jobs SET state='assigned',runner_id=$2,attempt_number=attempt_number+1,active_attempt_id=$3,lease_expires_at=now()+interval '5 minutes',started_at=COALESCE(started_at,now()),cancel_requested=false,error_code='',error_message='' WHERE id=$1 RETURNING `+jobColumns, jobID, runnerID, attempt))
 	if err != nil {
 		return store.Assignment{}, err
 	}
@@ -378,7 +439,7 @@ func (s *Store) Heartbeat(ctx context.Context, runnerID, attemptID uuid.UUID, cp
 		return ErrNotFound
 	}
 	if attemptID != uuid.Nil {
-		tag, err = tx.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()+interval '2 minutes' WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID)
+		tag, err = tx.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()+interval '5 minutes' WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID)
 		if err != nil {
 			return err
 		}
@@ -415,6 +476,7 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	if data == nil {
 		data = map[string]any{}
 	}
+	_, _ = s.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()+interval '5 minutes' WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID)
 	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) SELECT id,active_attempt_id,$3,$4,$5,$6 FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID, level, phase, message, data)
 	if err != nil {
 		return err

@@ -1096,6 +1096,71 @@ func TestPhase3ReplacedConnectionReleasesSlots(t *testing.T) {
 	_ = second
 }
 
+func TestPhase3ResumeJobsKeepsAttemptAcrossDisconnect(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if code, body := p3Create(t, env, "u:p:cookie_resume", 1); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	runnerID := uuid.New()
+	waitDisconnected := func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var connected bool
+			if err := env.store.DB.QueryRow(ctx, `SELECT connected FROM phase3.runners WHERE id=$1`, runnerID).Scan(&connected); err != nil {
+				t.Fatal(err)
+			}
+			if !connected {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("runner stayed connected after closing socket")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	open := func(active []string) *websocket.Conn {
+		wsURL := "ws" + strings.TrimPrefix(env.phaseURL, "http") + "/api/v3/ws?runner_id=" + runnerID.String()
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := map[string]any{"name": "machine", "os": "windows", "app_version": "admin-19", "slot_limit": 1, "capabilities": []string{"phase3", "resume_jobs"}}
+		if active != nil {
+			payload["active_attempt_ids"] = active
+		}
+		sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: p3JSON(payload)})
+		if welcome := readEnvelope(t, conn); welcome.Type != "runner.welcome" {
+			t.Fatalf("welcome: %#v", welcome)
+		}
+		return conn
+	}
+	conn := open([]string{})
+	msg := p3Ready(t, conn)
+	p3Work(t, msg)
+	conn.Close()
+	waitDisconnected()
+	job := p3Job(t, env, msg.JobID.String())
+	if job["state"] != "running" && job["state"] != "assigned" {
+		t.Fatalf("resume-capable disconnect must not requeue/fail job: %#v", job)
+	}
+	// Reconnect holding the attempt: same attempt_id must stay active.
+	conn2 := open([]string{msg.AttemptID.String()})
+	job = p3Job(t, env, msg.JobID.String())
+	if job["attempt_number"].(float64) != 1 || job["state"] == "failed" || job["state"] == "queued" {
+		t.Fatalf("attempt must stay owned by runner after resume: %#v", job)
+	}
+	// Reconnect holding no attempts: stale attempt is released (max_attempts=1 -> failed).
+	conn2.Close()
+	waitDisconnected()
+	conn3 := open([]string{})
+	defer conn3.Close()
+	job = p3Job(t, env, msg.JobID.String())
+	if job["state"] != "failed" {
+		t.Fatalf("abandoned attempt must be finalized on reconnect without it: %#v", job)
+	}
+}
+
 func TestPhase3QueuePause(t *testing.T) {
 	env := newPhase3(t)
 	if code, body := p3Create(t, env, "u:p:cookie_pause", 1); code != http.StatusCreated {

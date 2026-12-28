@@ -32,6 +32,12 @@ type Store interface {
 	RunnerDisconnected(ctx context.Context, id uuid.UUID)
 }
 
+// ResumeHelloStore is the optional phase3 extension of RunnerHello that also
+// receives the attempts the runner still holds after a socket drop.
+type ResumeHelloStore interface {
+	RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string) error
+}
+
 // LateResultStore is the optional phase3 behaviour for a result whose active
 // attempt is already gone (lease expired, runner reconnect, cancel race).
 type LateResultStore interface {
@@ -59,9 +65,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 	conn.SetReadLimit(MaxMessageBytes)
+	const readTimeout = 90 * time.Second
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(readTimeout))
+	})
 	out := make(chan []byte, 32)
 	done := make(chan struct{})
 	defer close(done)
+	pingTicker := time.NewTicker(20 * time.Second)
+	defer pingTicker.Stop()
 	go func() {
 		for {
 			select {
@@ -77,6 +90,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			case <-done:
 				return
+			case <-pingTicker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+					_ = conn.Close()
+					return
+				}
 			}
 		}
 	}()
@@ -96,6 +114,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := conn.ReadJSON(&msg); err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		if msg.Protocol != ProtocolVersion {
 			_ = s.reply(id, errorMessage(msg.MessageID, "unsupported protocol"))
 			continue
@@ -103,7 +122,17 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch msg.Type {
 		case "runner.hello":
 			var p runnerHello
-			if json.Unmarshal(msg.Payload, &p) != nil || s.Store.RunnerHello(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities) != nil {
+			if json.Unmarshal(msg.Payload, &p) != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
+				continue
+			}
+			var helloErr error
+			if resume, ok := s.Store.(ResumeHelloStore); ok {
+				helloErr = resume.RunnerHelloResume(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities, p.ActiveAttemptIDs)
+			} else {
+				helloErr = s.Store.RunnerHello(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities)
+			}
+			if helloErr != nil {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
 				continue
 			}
