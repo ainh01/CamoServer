@@ -4,9 +4,14 @@ import (
 	"context"
 
 	"camoucat.local/server/internal/domain"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAccount) (int64, error) {
+type googleExecer interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func upsertGoogleBatch(ctx context.Context, exec googleExecer, items []domain.GoogleAccount) (int64, error) {
 	if len(items) == 0 {
 		return 0, nil
 	}
@@ -18,7 +23,7 @@ func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAcco
 		passwords[i] = item.Password
 		logins[i] = item.LoginURL
 	}
-	tag, err := s.DB.Exec(ctx, `
+	tag, err := exec.Exec(ctx, `
 		INSERT INTO google_accounts (id, email, password, login_url, state)
 		SELECT gen_random_uuid(), email, password, login_url, 'available'
 		FROM unnest($1::text[], $2::text[], $3::text[]) AS t(email, password, login_url)
@@ -30,6 +35,10 @@ func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAcco
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAccount) (int64, error) {
+	return upsertGoogleBatch(ctx, s.DB, items)
 }
 
 func (s *Store) UpsertProxyBatch(ctx context.Context, items []domain.Proxy) (int64, error) {

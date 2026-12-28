@@ -51,7 +51,8 @@ var (
 )
 
 type Store struct {
-	DB *pgxpool.Pool
+	DB     *pgxpool.Pool
+	events *eventBroker
 }
 
 func NewStore(db *pgxpool.Pool) (*Store, error) {
@@ -68,10 +69,13 @@ func NewStore(db *pgxpool.Pool) (*Store, error) {
 	if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.runner_config_operations SET status='failed',error='server restarted while configuration update was pending',completed_at=now() WHERE status='pending'`); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	return &Store{DB: db}, nil
+	return &Store{DB: db, events: newEventBroker()}, nil
 }
 
 const jobColumns = `id,type,state,requested_runner_id,runner_id,roblox_account_id,payload,result,attempt_number,max_attempts,active_attempt_id,cancel_requested,error_code,error_message,created_at,started_at,finished_at`
@@ -206,13 +210,17 @@ func (s *Store) RunnerHelloResumeName(ctx context.Context, id uuid.UUID, name, o
 		}
 	}
 	storedSlots := slots
-	if slots < 0 || slots > 10 {
+	if storedSlots < MinRunnerWorkers || storedSlots > MaxRunnerWorkers {
 		storedSlots = 2
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,state,capabilities,connected,active_slots,last_seen_at) VALUES($1,$2,$3,$4,$5,'ready',$6,true,$7,now()) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN $8::boolean OR phase3.runners.name='' THEN $2 ELSE phase3.runners.name END,os=$3,app_version=$4,slot_limit=CASE WHEN phase3.runners.slot_limit BETWEEN 0 AND 10 THEN phase3.runners.slot_limit ELSE $5 END,capabilities=$6,connected=true,active_slots=$7,last_seen_at=now()`, id, name, os, version, storedSlots, capabilities, active, nameChanged); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,state,capabilities,connected,active_slots,last_seen_at) VALUES($1,$2,$3,$4,$5,'ready',$6,true,$7,now()) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN $8::boolean OR phase3.runners.name='' THEN $2 ELSE phase3.runners.name END,os=$3,app_version=$4,slot_limit=CASE WHEN phase3.runners.slot_limit BETWEEN 1 AND 10 THEN phase3.runners.slot_limit ELSE $5 END,capabilities=$6,connected=true,active_slots=$7,last_seen_at=now()`, id, name, os, version, storedSlots, capabilities, active, nameChanged); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.publish(id, "runtime")
+	return nil
 }
 
 func (s *Store) RunnerName(ctx context.Context, id uuid.UUID) (string, error) {
@@ -246,16 +254,26 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 		if err != nil {
 			return
 		}
-		_ = tx.Commit(ctx)
+		if _, err = tx.Exec(ctx, `UPDATE phase3.runner_config_operations SET status='failed',error='runner disconnected before configuration confirmation',completed_at=now() WHERE runner_id=$1 AND status='pending'`, id); err != nil {
+			return
+		}
+		if tx.Commit(ctx) == nil {
+			s.publish(id, "runtime")
+		}
 		return
 	}
 	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0,last_seen_at=now() WHERE id=$1`, id); err != nil {
 		return
 	}
+	if _, err = tx.Exec(ctx, `UPDATE phase3.runner_config_operations SET status='failed',error='runner disconnected before configuration confirmation',completed_at=now() WHERE runner_id=$1 AND status='pending'`, id); err != nil {
+		return
+	}
 	if err = requeueActiveJobs(ctx, tx, &id, nil, "runner_disconnected", "runner disconnected; job requeued"); err != nil {
 		return
 	}
-	_ = tx.Commit(ctx)
+	if tx.Commit(ctx) == nil {
+		s.publish(id, "runtime")
+	}
 }
 
 func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, keepAttemptIDs []uuid.UUID, errorCode, errorMessage string) error {
@@ -384,7 +402,11 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	if err != nil {
 		return store.Assignment{}, err
 	}
-	if runnerState == "maintenance" || !connected || slots >= slotLimit {
+	var pendingConfig bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runner_config_operations WHERE runner_id=$1 AND status='pending')`, runnerID).Scan(&pendingConfig); err != nil {
+		return store.Assignment{}, err
+	}
+	if runnerState == "maintenance" || !connected || slots >= slotLimit || pendingConfig {
 		return store.Assignment{}, ErrNoJob
 	}
 	var proxy string
@@ -446,6 +468,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	if err = tx.Commit(ctx); err != nil {
 		return store.Assignment{}, err
 	}
+	s.publish(runnerID, "runtime")
 	cookie, _ := job.Payload["cookie"].(string)
 	username, _ := job.Payload["username"].(string)
 	password, _ := job.Payload["password"].(string)
@@ -482,7 +505,11 @@ func (s *Store) Heartbeat(ctx context.Context, runnerID, attemptID uuid.UUID, cp
 			return fmt.Errorf("no active attempt")
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.publish(runnerID, "runtime")
+	return nil
 }
 
 func (s *Store) StartAttempt(ctx context.Context, runnerID, attemptID uuid.UUID) error {
@@ -665,7 +692,11 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	if _, err = tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0),last_seen_at=now() WHERE id=$1`, runnerID); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.publish(runnerID, "runtime")
+	return nil
 }
 
 func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error {
@@ -723,7 +754,11 @@ func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attempt
 	if _, err = tx.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) VALUES($1,$2,'info','result',$3,$4)`, jobID, attemptID, fmt.Sprintf("late attempt %d succeeded", attempts), map[string]any{"outcome": "succeeded", "late": true}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	s.publish(runnerID, "runtime")
+	return nil
 }
 
 func (s *Store) ReapExpired(ctx context.Context) error {
@@ -756,7 +791,9 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	changed := map[uuid.UUID]struct{}{}
 	for _, item := range jobs {
+		changed[item.runner] = struct{}{}
 		if _, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=GREATEST(active_slots-1,0) WHERE id=$1`, item.runner); err != nil {
 			return err
 		}
@@ -784,7 +821,13 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 			}
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for id := range changed {
+		s.publish(id, "runtime")
+	}
+	return nil
 }
 
 func parseLine(row string) (map[string]any, error) {
@@ -1233,7 +1276,7 @@ func (s *Store) UpdateRunnerConfig(ctx context.Context, id uuid.UUID, name, stat
 		return domain.Runner{}, err
 	}
 	defer tx.Rollback(ctx)
-	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET name=$2,state=$3,slot_limit=$4 WHERE id=$1`, id, name, state, workers)
+	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET name=$2,state=$3,slot_limit=$4,config_revision=config_revision+1 WHERE id=$1`, id, name, state, workers)
 	if err != nil {
 		return domain.Runner{}, err
 	}
@@ -1253,6 +1296,7 @@ func (s *Store) UpdateRunnerConfig(ctx context.Context, id uuid.UUID, name, stat
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Runner{}, err
 	}
+	s.publish(id, "config")
 	return r, nil
 }
 
@@ -1328,6 +1372,7 @@ func (s *Store) UpdateRunnerProxies(ctx context.Context, id uuid.UUID, proxies [
 	if err := tx.Commit(ctx); err != nil {
 		return domain.Runner{}, err
 	}
+	s.publish(id, "config")
 	return r, nil
 }
 

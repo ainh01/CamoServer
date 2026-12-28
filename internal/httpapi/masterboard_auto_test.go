@@ -20,12 +20,21 @@ import (
 )
 
 type fakeMaileduState struct {
-	mu           sync.Mutex
-	balance      float64
-	entries      []string
-	profileCalls int
-	buyCalls     int
-	amounts      []int
+	mu             sync.Mutex
+	balance        float64
+	entries        []string
+	profileCalls   int
+	buyCalls       int
+	amounts        []int
+	profileEntered chan<- struct{}
+	profileRelease <-chan struct{}
+}
+
+func (f *fakeMaileduState) blockProfile(entered chan<- struct{}, release <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.profileEntered = entered
+	f.profileRelease = release
 }
 
 func newFakeMailedu(t *testing.T, balance float64, entries []string) (*mailedu.Client, *fakeMaileduState) {
@@ -38,6 +47,17 @@ func newFakeMailedu(t *testing.T, balance float64, entries []string) (*mailedu.C
 		switch r.URL.Path {
 		case "/profile":
 			state.profileCalls++
+			if state.profileEntered != nil || state.profileRelease != nil {
+				entered, release := state.profileEntered, state.profileRelease
+				state.mu.Unlock()
+				if entered != nil {
+					entered <- struct{}{}
+				}
+				if release != nil {
+					<-release
+				}
+				state.mu.Lock()
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "success",
 				"data":   map[string]any{"username": "tester", "money": state.balance},
@@ -417,6 +437,298 @@ func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
 	}
 	if summary := readSummary(); summary.HarvestedTotal != 2 || summary.Persistent != 0 {
 		t.Fatalf("unexpected summary after failed attempt and replacement: %+v", summary)
+	}
+}
+
+func TestMasterboardPhase3TargetConcurrentShortfall(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 0, 0, 3)
+	insertRoblox(t, env, "archived_harvested", "archived_cookie", "harvested", true)
+	for i := 0; i < 5; i++ {
+		insertRoblox(t, env, fmt.Sprintf("consistent_%d", i), fmt.Sprintf("consistent_cookie_%d", i), "persistent", false)
+	}
+
+	const callers = 8
+	results := make([]int, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = env.store.EnsureHarvestedTarget(ctx)
+		}(i)
+	}
+	wg.Wait()
+	total := 0
+	for i := 0; i < callers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		total += results[i]
+	}
+	if total != 2 {
+		t.Fatalf("expected shortfall 2 copied once, got %d", total)
+	}
+	var jobs int
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 2 {
+		t.Fatalf("expected 2 active Phase 3 jobs, got %d", jobs)
+	}
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+		t.Fatalf("repeated tick should do nothing, got copied=%d err=%v", copied, err)
+	}
+}
+
+func TestMasterboardSettingsValidation(t *testing.T) {
+	env := newPhase3(t)
+	code, initial := p3Request(t, "GET", env.mainURL+"/api/v1/masterboard/settings", nil)
+	if code != http.StatusOK {
+		t.Fatalf("get settings status=%d body=%s", code, initial)
+	}
+	for name, payload := range map[string]map[string]any{
+		"missing field": {"auto_buy_below": 1, "auto_reg_below": 2},
+		"negative":      {"auto_buy_below": 1, "auto_reg_below": 2, "phase3_target": -1},
+	} {
+		code, body := p3Request(t, "PUT", env.mainURL+"/api/v1/masterboard/settings", payload)
+		if code != http.StatusBadRequest || !strings.Contains(body, "invalid_settings") {
+			t.Fatalf("%s: status=%d body=%s", name, code, body)
+		}
+	}
+	code, unchanged := p3Request(t, "GET", env.mainURL+"/api/v1/masterboard/settings", nil)
+	if code != http.StatusOK || unchanged != initial {
+		t.Fatalf("invalid updates changed settings: status=%d before=%s after=%s", code, initial, unchanged)
+	}
+
+	code, body := p3Request(t, "PUT", env.mainURL+"/api/v1/masterboard/settings", map[string]any{
+		"auto_buy_below": 4,
+		"auto_reg_below": 0,
+		"phase3_target":  6,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("valid update status=%d body=%s", code, body)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(body), &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings["auto_buy_below"].(float64) != 4 || settings["auto_reg_below"].(float64) != 0 || settings["phase3_target"].(float64) != 6 {
+		t.Fatalf("unexpected saved settings: %#v", settings)
+	}
+	code, saved := p3Request(t, "GET", env.mainURL+"/api/v1/masterboard/settings", nil)
+	if code != http.StatusOK || saved != body {
+		t.Fatalf("get after update status=%d body=%s want=%s", code, saved, body)
+	}
+}
+
+func TestMasterboardPauseWaitsForInFlightAutomation(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 0, 1, 0)
+	insertGoogleAvailable(t, env, "pending@example.com")
+	insertProxy(t, env)
+
+	lockTx, err := env.main.DB.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback(ctx)
+	if _, err := lockTx.Exec(ctx, `LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		n   int
+		err error
+	}
+	regDone := make(chan result, 1)
+	go func() {
+		n, err := env.main.AutoRegisterPersistent(ctx)
+		regDone <- result{n: n, err: err}
+	}()
+	waitBlocked := func(pattern string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			var waiting bool
+			if err := env.main.DB.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE datname=current_database() AND state='active'
+					AND wait_event_type='Lock' AND query ILIKE $1)`, pattern).Scan(&waiting); err != nil {
+				t.Fatal(err)
+			}
+			if waiting {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for query matching %q to block", pattern)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitBlocked("%phase1_phase2_harvest%")
+
+	pauseDone := make(chan error, 1)
+	go func() { pauseDone <- env.store.SetQueuePaused(ctx, true) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case err := <-pauseDone:
+			t.Fatalf("pause completed while automation transaction was still in flight: %v", err)
+		default:
+		}
+		var waiting bool
+		if err := env.main.DB.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity
+			WHERE datname=current_database() AND state='active'
+				AND wait_event_type='Lock' AND query ILIKE '%phase3.queue_state%')`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for pause to block on in-flight automation")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-regDone:
+		if res.err != nil || res.n != 1 {
+			t.Fatalf("auto-register result n=%d err=%v", res.n, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("auto-register did not finish")
+	}
+	select {
+	case err := <-pauseDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pause did not finish")
+	}
+	if paused, err := env.store.QueuePaused(ctx); err != nil || !paused {
+		t.Fatalf("queue should be paused: paused=%v err=%v", paused, err)
+	}
+}
+
+func TestMasterboardAutomationEngineSingleFlight(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 3, 2, 2)
+	insertGoogleAvailable(t, env, "seed@example.com")
+	insertRoblox(t, env, "persistent_one", "cookie_persistent_one", "persistent", false)
+	insertRoblox(t, env, "archived_one", "cookie_archived_one", "harvested", true)
+	insertProxy(t, env)
+
+	client, fake := newFakeMailedu(t, 10000, []string{
+		"buy1@example.com|pw1|https://mail.google.com",
+		"buy2@example.com|pw2|https://mail.google.com",
+	})
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	fake.blockProfile(entered, release)
+
+	engine := masterboardautomation.New(env.main, env.store)
+	engine.Mailedu = client
+	engine.Logf = func(format string, args ...any) { t.Logf(format, args...) }
+	firstDone := make(chan struct{})
+	go func() {
+		engine.RunOnce(ctx)
+		close(firstDone)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not reach Mailedu profile")
+	}
+
+	secondDone := make(chan struct{})
+	go func() {
+		engine.RunOnce(ctx)
+		close(secondDone)
+	}()
+	select {
+	case <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("overlapping run blocked instead of being skipped")
+	}
+	var mainJobs, phaseJobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 0 || phaseJobs != 0 {
+		t.Fatalf("overlapping run created jobs while first was in flight: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+
+	close(release)
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first run did not finish")
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 1 || phaseJobs != 1 {
+		t.Fatalf("first run did not complete all rules: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+	profileCalls, buyCalls, amounts, _ := fake.snapshot()
+	if profileCalls != 1 || buyCalls != 1 || len(amounts) != 1 || amounts[0] != 2 {
+		t.Fatalf("unexpected Mailedu calls: profile=%d buy=%d amounts=%v", profileCalls, buyCalls, amounts)
+	}
+}
+
+func TestMasterboardAutomationEngineIsolatesRuleErrors(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 2, 2, 2)
+	insertGoogleAvailable(t, env, "seed@example.com")
+	insertRoblox(t, env, "persistent_one", "cookie_persistent_one", "persistent", false)
+	insertRoblox(t, env, "archived_one", "cookie_archived_one", "harvested", true)
+	insertProxy(t, env)
+
+	client, fake := newFakeMailedu(t, 10000, nil)
+	client.ProfileURL += "/unavailable"
+	engine := masterboardautomation.New(env.main, env.store)
+	engine.Mailedu = client
+	engine.Logf = func(format string, args ...any) { t.Logf(format, args...) }
+	if err := engine.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var mainJobs, phaseJobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 1 || phaseJobs != 1 {
+		t.Fatalf("Mailedu failure blocked other rules: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+	if _, buyCalls, _, _ := fake.snapshot(); buyCalls != 0 {
+		t.Fatalf("failed Mailedu profile still bought accounts: buy=%d", buyCalls)
 	}
 }
 

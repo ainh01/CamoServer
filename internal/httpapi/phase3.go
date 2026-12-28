@@ -1,8 +1,11 @@
 package httpapi
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/runnerhub"
@@ -17,7 +20,10 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("GET /api/v3/queue", a.queueState)
 	mux.HandleFunc("POST /api/v3/queue/pause", a.pauseQueue)
 	mux.HandleFunc("POST /api/v3/queue/resume", a.resumeQueue)
+	mux.HandleFunc("GET /api/v3/events", a.events)
 	mux.HandleFunc("GET /api/v3/runners", a.listRunners)
+	mux.HandleFunc("GET /api/v3/runners/{id}/snapshot", a.runnerSnapshot)
+	mux.HandleFunc("POST /api/v3/runners/{id}/config", a.submitRunnerConfig)
 	mux.HandleFunc("PUT /api/v3/runners/{id}", a.updateRunner)
 	mux.HandleFunc("GET /api/v3/runners/{id}/proxies", a.runnerProxies)
 	mux.HandleFunc("PUT /api/v3/runners/{id}/proxies", a.updateRunnerProxies)
@@ -186,8 +192,8 @@ func (a *phase3API) updateRunner(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_runner", "state must be ready or maintenance")
 		return
 	}
-	if *in.Workers < 0 || *in.Workers > 10 {
-		writeError(w, http.StatusBadRequest, "invalid_runner", "workers must be between 0 and 10")
+	if *in.Workers < 1 || *in.Workers > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "workers must be between 1 and 10")
 		return
 	}
 	var proxies []string
@@ -206,6 +212,166 @@ func (a *phase3API) updateRunner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, runner)
+}
+
+func (a *phase3API) runnerSnapshot(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	snap, err := a.store.RunnerSnapshot(r.Context(), id)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+type phase3RunnerConfigInput struct {
+	BaseRevision *int64          `json:"base_revision"`
+	Origin       string          `json:"origin"`
+	Name         *string         `json:"name"`
+	State        *string         `json:"state"`
+	WorkerLimit  *int            `json:"worker_limit"`
+	Proxies      json.RawMessage `json:"proxies"`
+}
+
+func (a *phase3API) configError(w http.ResponseWriter, r *http.Request, id uuid.UUID, err error) {
+	var conflict *phase3.RevisionConflictError
+	switch {
+	case errors.As(err, &conflict):
+		payload := map[string]any{"error": map[string]string{"code": "revision_conflict", "message": err.Error()}, "current_revision": conflict.CurrentRevision}
+		if snap, snapErr := a.store.RunnerSnapshot(r.Context(), id); snapErr == nil {
+			payload["current_snapshot"] = snap
+		}
+		writeJSON(w, http.StatusConflict, payload)
+	case errors.Is(err, phase3.ErrRunnerOffline):
+		writeError(w, http.StatusConflict, "runner_offline", err.Error())
+	case errors.Is(err, phase3.ErrConfigSyncUnsupported):
+		writeError(w, http.StatusConflict, "admin_upgrade_required", err.Error())
+	case errors.Is(err, phase3.ErrOperationPending):
+		writeError(w, http.StatusConflict, "operation_pending", err.Error())
+	default:
+		storeError(w, err)
+	}
+}
+
+func (a *phase3API) submitRunnerConfig(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in phase3RunnerConfigInput
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.BaseRevision == nil || in.Name == nil || in.State == nil || in.WorkerLimit == nil || len(in.Proxies) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "base_revision, name, state, worker_limit and proxies are required")
+		return
+	}
+	var proxies []string
+	if err := json.Unmarshal(in.Proxies, &proxies); err != nil {
+		var textValue string
+		if err := json.Unmarshal(in.Proxies, &textValue); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_runner", "proxies must be an array of lines or a newline-separated string")
+			return
+		}
+		parsed, parseErr := phase3.ParseRunnerProxies(textValue)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_runner", parseErr.Error())
+			return
+		}
+		proxies = parsed
+	}
+	if _, err := phase3.NormalizeRunnerConfig(*in.Name, *in.State, *in.WorkerLimit, proxies); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", err.Error())
+		return
+	}
+	origin := strings.TrimSpace(in.Origin)
+	if origin == "" {
+		origin = "board"
+	}
+	op, snap, err := a.store.SubmitRunnerConfig(r.Context(), id, *in.BaseRevision, *in.Name, *in.State, *in.WorkerLimit, proxies, origin)
+	if err != nil {
+		a.configError(w, r, id, err)
+		return
+	}
+	if !a.websocket.SendConfigApply(op) {
+		failedSnap, failErr := a.store.FailRunnerConfig(r.Context(), id, op.ID, "runner disconnected before configuration could be applied")
+		if failErr == nil {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"code": "runner_offline", "message": "runner disconnected before configuration could be applied"}, "snapshot": failedSnap})
+			return
+		}
+		writeError(w, http.StatusConflict, "runner_offline", "runner disconnected before configuration could be applied")
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"operation": op, "snapshot": snap})
+}
+
+func writeSSE(w http.ResponseWriter, event string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write([]byte("event: " + event + "\ndata: " + string(data) + "\n\n"))
+	return err
+}
+
+func (a *phase3API) events(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming_unavailable", "event streaming is not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	ch, cancel := a.store.SubscribeEvents()
+	defer cancel()
+	lastSeq := a.store.CurrentEventSeq()
+	snapshots, err := a.store.RunnerSnapshots(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "the server could not complete the request")
+		return
+	}
+	for _, snap := range snapshots {
+		if writeSSE(w, "snapshot", map[string]any{"seq": lastSeq, "snapshot": snap}) != nil {
+			return
+		}
+	}
+	flusher.Flush()
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+				return
+			}
+			flusher.Flush()
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if ev.Seq <= lastSeq {
+				continue
+			}
+			lastSeq = ev.Seq
+			snap, err := a.store.RunnerSnapshot(r.Context(), ev.RunnerID)
+			if err != nil && !errors.Is(err, phase3.ErrNotFound) {
+				return
+			}
+			if err == nil {
+				if writeSSE(w, "snapshot", map[string]any{"seq": ev.Seq, "snapshot": snap}) != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
+	}
 }
 
 func (a *phase3API) listJobs(w http.ResponseWriter, r *http.Request) {

@@ -155,7 +155,7 @@
         const body = $("p3-runners-body");
         body.replaceChildren();
         if (!p3.runners.length) {
-            body.appendChild(emptyRow(5, "No Phase 3 runner connected yet."));
+            body.appendChild(emptyRow(6, "No Phase 3 runner connected yet."));
             return;
         }
         const sorted = [...p3.runners].sort((a, b) => Number(b.connected) - Number(a.connected));
@@ -166,12 +166,19 @@
                         el("div", { text: runner.name }),
                         el("div", { class: "mono muted", text: runner.id }),
                     ]),
-                    el("td", null, stateBadge(runner.connected ? "connected" : "disconnected")),
+                    el("td", null, [
+                        stateBadge(runner.connected ? "connected" : "disconnected"),
+                        el("span", {
+                            class: `badge ${runner.state === "maintenance" ? "bad" : "ok"}`,
+                            text: runner.state === "maintenance" ? "Bảo trì" : "Sẵn sàng",
+                        }),
+                    ]),
                     el("td", { text: `${runner.active_slots || 0} of ${runner.slot_limit || 1}` }),
                     el("td", {
                         text: `${Math.round(runner.cpu_percent || 0)}% / ${Math.round(runner.memory_percent || 0)}%`,
                     }),
                     el("td", { text: fmtTime(runner.last_seen_at) }),
+                    el("td", { text: `${Number(runner.proxy_count || 0).toLocaleString()} proxy` }),
                 ])
             );
         }

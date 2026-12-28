@@ -538,7 +538,7 @@
             </div>
             <div class="page-actions">
                 <button class="btn secondary" type="button" id="p3-pause">Pause queue</button>
-                <button class="btn primary" type="button" id="p3-export" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin này nhưng vẫn được tính vào tổng đã harvest và mục tiêu.">Download</button>
+                <button class="btn primary" type="button" id="p3-export" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin trong kho nhưng vẫn được tính vào tổng đã harvest và mục tiêu (không copy bù chỉ vì đã tải).">Download</button>
             </div>
         </div>
         <div class="stats p3-stats" id="p3-stats"></div>
@@ -621,6 +621,7 @@
                         <th>Active jobs</th>
                         <th>CPU / RAM</th>
                         <th>Last seen</th>
+                        <th>Proxy</th>
                     </tr>
                     </thead>
                     <tbody id="p3-runners-body"></tbody>
@@ -652,7 +653,7 @@
                 <span class="mb-stat-meta" id="mb-google-meta">Lưu trữ: —</span>
                 <label class="mb-threshold">
                     <span>Tự mua khi khả dụng dưới:</span>
-                    <input id="mb-auto-buy" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự mua khi khả dụng dưới" title="Khi số Google khả dụng (state=available, chưa lưu trữ) thấp hơn ngưỡng này, server tự mua thêm đúng phần thiếu bằng số dư Mailedu, không mua quá số dư. Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
+                    <input id="mb-auto-buy" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự mua khi khả dụng dưới" title="Khi số Google khả dụng (state=available, chưa lưu trữ) thấp hơn ngưỡng này, server tự mua thêm đúng phần thiếu bằng số dư Mailedu, tối đa floor(số dư / 126 VND). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
                 </label>
             </div>
             <div class="stat mb-stat">
@@ -661,23 +662,25 @@
                 <span class="mb-stat-meta" id="mb-phase2-meta">Lưu trữ: —</span>
                 <label class="mb-threshold">
                     <span>Tự reg khi consistent dưới:</span>
-                    <input id="mb-auto-reg" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự reg khi consistent dưới" title="Khi số tài khoản Phase 2 consistent (state=persistent, chưa lưu trữ) thấp hơn ngưỡng này, server tự tạo job Phase 1+2+harvest đúng phần thiếu (trừ job đang chờ/chạy sẽ tạo ra consistent). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
+                    <input id="mb-auto-reg" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự reg khi consistent dưới" title="Khi số tài khoản Phase 2 consistent (state=persistent, chưa lưu trữ) thấp hơn ngưỡng này, server tự tạo job Phase 1+2+harvest đúng phần thiếu (trừ job Phase 2 đang queued/assigned/running). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
                 </label>
             </div>
             <div class="stat mb-stat">
-                <span class="stat-label">Phase 3 đã harvest (tổng)</span>
+                <span class="stat-label" title="Tổng tất cả tài khoản state=harvested (gồm cả đã tải/lưu trữ). Phần còn trong kho hiển thị ở dòng Trong kho bên dưới.">Phase 3 đã harvest (tổng, gồm đã tải)</span>
                 <span class="stat-value" id="mb-phase3-bin">—</span>
-                <span class="mb-stat-meta" id="mb-phase3-meta">Chưa tải: — · Lỗi/Hủy: —</span>
-                <button class="btn primary small mb-download" type="button" id="mb-phase3-download" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin này nhưng vẫn được tính vào tổng đã harvest và mục tiêu.">Download</button>
+                <span class="mb-stat-meta" id="mb-phase3-meta">Trong kho: — · Chưa tải: — · Lỗi/Hủy: —</span>
+                <button class="btn primary small mb-download" type="button" id="mb-phase3-download" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin trong kho nhưng vẫn được tính vào tổng đã harvest và mục tiêu (không copy bù chỉ vì đã tải).">Download</button>
                 <label class="mb-threshold">
                     <span>Mục tiêu Phase 3 tổng:</span>
-                    <input id="mb-phase3-target" type="number" min="0" step="1" value="100" inputmode="numeric" aria-label="Mục tiêu Phase 3 tổng" title="Khi tổng số tài khoản Phase 3 đã harvest (state=harvested, kể cả đã tải xuống) thấp hơn mục tiêu này, server tự copy tài khoản consistent thành job Phase 3 cho đúng phần thiếu (trừ job Phase 3 đang chờ/chạy, max_attempts=1). Không tạo job khi queue đang Pause. 0 = tắt.">
+                    <input id="mb-phase3-target" type="number" min="0" step="1" value="100" inputmode="numeric" aria-label="Mục tiêu Phase 3 tổng" title="Khi tổng số tài khoản Phase 3 đã harvest (state=harvested, kể cả đã tải xuống/lưu trữ) thấp hơn mục tiêu này, server tự copy tài khoản consistent thành job Phase 3 cho đúng phần thiếu (trừ job Phase 3 copied đang queued/assigned/running, max_attempts=1, không tự retry job lỗi). Không tạo job khi queue đang Pause. 0 = tắt.">
                 </label>
             </div>
         </div>
         <dialog class="mb-runner-dialog" id="mb-runner-dialog" aria-labelledby="mb-runner-dialog-title">
             <form method="dialog" id="mb-runner-form">
                 <h2 id="mb-runner-dialog-title">Edit runner Phase 3</h2>
+                <p class="muted mb-runner-meta" id="mb-runner-meta">—</p>
+                <p class="inline-msg bad" id="mb-runner-conflict" hidden></p>
                 <label class="field">
                     <span>Tên</span>
                     <input id="mb-runner-name" type="text" maxlength="200" required>
@@ -692,7 +695,6 @@
                 <label class="field">
                     <span>Số lượng worker</span>
                     <select id="mb-runner-workers" aria-label="Số lượng worker">
-                        <option value="0">0</option>
                         <option value="1">1</option>
                         <option value="2" selected>2</option>
                         <option value="3">3</option>
@@ -710,6 +712,7 @@
                     <textarea id="mb-runner-proxy" class="mb-proxy-textarea" rows="10" spellcheck="false" placeholder="Mỗi proxy một dòng, tối đa 100000 dòng"></textarea>
                 </label>
                 <div class="form-actions mb-runner-dialog-actions">
+                    <button class="btn secondary" type="button" id="mb-runner-reload" title="Tải lại cấu hình đã xác nhận trên server và bỏ bản nháp hiện tại">Reload</button>
                     <button class="btn secondary" type="button" id="mb-runner-cancel">Cancel</button>
                     <button class="btn primary" type="submit" id="mb-runner-save">Save</button>
                 </div>

@@ -59,6 +59,9 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"state=harvested",
 		"0 = tắt",
 		"Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động",
+		"gồm đã tải",
+		"Trong kho:",
+		"không tự retry job lỗi",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)

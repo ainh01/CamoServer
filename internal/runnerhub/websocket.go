@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
+	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/store"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -43,6 +45,30 @@ type RunnerNameStore interface {
 
 type LateResultStore interface {
 	CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error
+}
+
+type ConfigSyncStore interface {
+	RunnerSnapshot(ctx context.Context, id uuid.UUID) (phase3.RunnerSnapshot, error)
+	SubmitRunnerConfig(ctx context.Context, id uuid.UUID, baseRevision int64, name, state string, workers int, proxies []string, origin string) (phase3.RunnerConfigOperation, phase3.RunnerSnapshot, error)
+	ConfirmRunnerConfig(ctx context.Context, runnerID, opID uuid.UUID, proxyHash string, proxyCount int) (phase3.RunnerSnapshot, error)
+	FailRunnerConfig(ctx context.Context, runnerID, opID uuid.UUID, message string) (phase3.RunnerSnapshot, error)
+}
+
+func (s *Service) configStore() (ConfigSyncStore, bool) {
+	cs, ok := s.Store.(ConfigSyncStore)
+	return cs, ok
+}
+
+func (s *Service) SendConfigApply(op phase3.RunnerConfigOperation) bool {
+	payload := text(map[string]any{
+		"operation_id":  op.ID,
+		"runner_id":     op.RunnerID,
+		"base_revision": op.BaseRevision,
+		"config":        op.Config,
+		"proxy_sha256":  op.ProxySHA256,
+	})
+	env := Envelope{Protocol: ProtocolVersion, Type: "runner.config.apply", MessageID: op.ID.String(), RunnerID: op.RunnerID, Payload: payload}
+	return s.Hub.Send(op.RunnerID, text(env))
 }
 
 func NewService(s Store, h *Hub) *Service {
@@ -109,6 +135,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	configSyncEnabled := false
+	configSynced := false
 	for {
 		var msg Envelope
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -138,14 +166,136 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
 				continue
 			}
+			configSyncEnabled = hasCapability(p.Capabilities, "config_sync")
+			configSynced = !configSyncEnabled
 			welcome := map[string]any{"runner_id": id, "status": "connected"}
 			if named, ok := s.Store.(RunnerNameStore); ok {
 				if name, nameErr := named.RunnerName(r.Context(), id); nameErr == nil && name != "" {
 					welcome["name"] = name
 				}
 			}
-			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.welcome", MessageID: msg.MessageID, Payload: text(welcome)})
+			if cs, ok := s.configStore(); ok {
+				if snap, snapErr := cs.RunnerSnapshot(r.Context(), id); snapErr == nil {
+					welcome["snapshot"] = snap
+					welcome["name"] = snap.Config.Name
+				}
+			}
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.welcome", MessageID: msg.MessageID, RunnerID: id, Payload: text(welcome)})
+		case "runner.snapshot_ack":
+			var ack runnerSnapshotAck
+			_ = json.Unmarshal(msg.Payload, &ack)
+			if cs, ok := s.configStore(); ok {
+				if snap, snapErr := cs.RunnerSnapshot(r.Context(), id); snapErr == nil {
+					if ack.ConfigRevision > 0 && ack.ConfigRevision != snap.ConfigRevision {
+						_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "error": "snapshot revision mismatch", "snapshot": snap})})
+						_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.snapshot", RunnerID: id, Payload: text(snap)})
+						continue
+					}
+				}
+			}
+			configSynced = true
+		case "runner.config.update":
+			if !configSynced {
+				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "error": "snapshot acknowledgement required"})})
+				continue
+			}
+			var upd runnerConfigUpdate
+			if json.Unmarshal(msg.Payload, &upd) != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid configuration update"))
+				continue
+			}
+			cs, ok := s.configStore()
+			if !ok {
+				_ = s.reply(id, errorMessage(msg.MessageID, "configuration sync is unavailable"))
+				continue
+			}
+			origin := upd.Origin
+			if origin == "" {
+				origin = "admin"
+			}
+			op, snap, err := cs.SubmitRunnerConfig(r.Context(), id, upd.BaseRevision, upd.Name, upd.State, upd.WorkerLimit, upd.Proxies, origin)
+			if err != nil {
+				payload := map[string]any{"status": "failed", "error": err.Error()}
+				if current, snapErr := cs.RunnerSnapshot(r.Context(), id); snapErr == nil {
+					payload["snapshot"] = current
+				}
+				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(payload)})
+				continue
+			}
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "pending", "operation_id": op.ID, "snapshot": snap})})
+			if !s.SendConfigApply(op) {
+				if failedSnap, failErr := cs.FailRunnerConfig(r.Context(), id, op.ID, "runner disconnected before configuration could be applied"); failErr == nil {
+					_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "operation_id": op.ID, "error": "runner offline", "snapshot": failedSnap})})
+				}
+			}
+		case "runner.config.apply_ack":
+			var ack runnerConfigApplyAck
+			if json.Unmarshal(msg.Payload, &ack) != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid configuration acknowledgement"))
+				continue
+			}
+			opID, parseErr := uuid.Parse(ack.OperationID)
+			if parseErr != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid operation_id"))
+				continue
+			}
+			cs, ok := s.configStore()
+			if !ok {
+				_ = s.reply(id, errorMessage(msg.MessageID, "configuration sync is unavailable"))
+				continue
+			}
+			snap, err := cs.ConfirmRunnerConfig(r.Context(), id, opID, strings.ToLower(strings.TrimSpace(ack.ProxySHA256)), ack.ProxyCount)
+			if err != nil {
+				payload := map[string]any{"status": "failed", "operation_id": opID, "error": err.Error()}
+				if !errors.Is(err, store.ErrNotFound) {
+					if current, snapErr := cs.RunnerSnapshot(r.Context(), id); snapErr == nil {
+						payload["snapshot"] = current
+						if errors.Is(err, phase3.ErrConfigAckMismatch) && current.Sync.Error != "" {
+							payload["error"] = current.Sync.Error
+						}
+					}
+				}
+				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(payload)})
+				continue
+			}
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.snapshot", RunnerID: id, Payload: text(snap)})
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "confirmed", "operation_id": opID, "snapshot": snap})})
+		case "runner.config.apply_nack":
+			var nack runnerConfigApplyNack
+			if json.Unmarshal(msg.Payload, &nack) != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid configuration rejection"))
+				continue
+			}
+			opID, parseErr := uuid.Parse(nack.OperationID)
+			if parseErr != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, "invalid operation_id"))
+				continue
+			}
+			cs, ok := s.configStore()
+			if !ok {
+				_ = s.reply(id, errorMessage(msg.MessageID, "configuration sync is unavailable"))
+				continue
+			}
+			snap, err := cs.FailRunnerConfig(r.Context(), id, opID, nack.Error)
+			if err != nil {
+				_ = s.reply(id, errorMessage(msg.MessageID, err.Error()))
+				continue
+			}
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.snapshot", RunnerID: id, Payload: text(snap)})
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "operation_id": opID, "error": nack.Error, "snapshot": snap})})
+		case "runner.runtime":
+			var p struct {
+				CPUPercent    *float64 `json:"cpu_percent"`
+				MemoryPercent *float64 `json:"memory_percent"`
+			}
+			if json.Unmarshal(msg.Payload, &p) == nil && p.CPUPercent != nil && p.MemoryPercent != nil {
+				_ = s.Store.Heartbeat(r.Context(), id, uuid.Nil, *p.CPUPercent, *p.MemoryPercent)
+			}
 		case "runner.ready":
+			if configSyncEnabled && !configSynced {
+				_ = s.reply(id, errorMessage(msg.MessageID, "snapshot acknowledgement required"))
+				continue
+			}
 			assignment, err := s.Store.Lease(r.Context(), id)
 			if errors.Is(err, store.ErrNoJob) {
 				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.idle", MessageID: msg.MessageID})

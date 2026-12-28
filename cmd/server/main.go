@@ -67,6 +67,9 @@ func main() {
 				if err := phase3Store.ReapExpired(context.Background()); err != nil {
 					log.Printf("expire phase3 jobs: %v", err)
 				}
+				if _, err := phase3Store.FailExpiredConfigOperations(context.Background(), 30*time.Second); err != nil {
+					log.Printf("expire phase3 runner config operations: %v", err)
+				}
 			case <-ctx.Done():
 				return
 			}

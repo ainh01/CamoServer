@@ -14,7 +14,7 @@ import (
 
 func automationPaused(ctx context.Context, tx pgx.Tx) (bool, error) {
 	var paused bool
-	err := tx.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id=true`).Scan(&paused)
+	err := tx.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id=true FOR SHARE`).Scan(&paused)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return true, nil
 	}
@@ -107,29 +107,14 @@ func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int,
 	if len(accounts) == 0 {
 		return 0, fmt.Errorf("mailedu buy returned no valid accounts")
 	}
-	emails := make([]string, len(accounts))
-	passwords := make([]string, len(accounts))
-	logins := make([]string, len(accounts))
-	for i, item := range accounts {
-		emails[i] = item.Email
-		passwords[i] = item.Password
-		logins[i] = item.LoginURL
-	}
-	tag, err := tx.Exec(ctx, `
-		INSERT INTO google_accounts (id, email, password, login_url, state)
-		SELECT gen_random_uuid(), email, password, login_url, 'available'
-		FROM unnest($1::text[], $2::text[], $3::text[]) AS t(email, password, login_url)
-		ON CONFLICT (normalized_email) DO UPDATE
-		SET email = EXCLUDED.email, password = EXCLUDED.password,
-			login_url = EXCLUDED.login_url, updated_at = now()
-		WHERE google_accounts.deleted_at IS NULL`, emails, passwords, logins)
+	applied, err := upsertGoogleBatch(ctx, tx, accounts)
 	if err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	return int(applied), nil
 }
 
 func (s *Store) AutoRegisterPersistent(ctx context.Context) (int, error) {

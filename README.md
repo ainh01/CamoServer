@@ -185,8 +185,8 @@ required.
 ### Master Board automation
 
 The server evaluates the three Master Board thresholds every 15 seconds, each
-rule in its own transaction with a shared advisory lock, so repeated ticks or
-concurrent server requests cannot duplicate work:
+rule in its own transaction with its own transaction advisory lock, so repeated
+ticks or concurrent server requests cannot duplicate work:
 
 - `auto_buy_below` — when available Google accounts (`google_accounts` with
   `state='available'` and `deleted_at IS NULL`) are below the threshold, the
@@ -207,19 +207,67 @@ concurrent server requests cannot duplicate work:
   automatically, and downloaded rows still count toward the target. `0`
   disables this rule.
 
-When `phase3.queue_state.paused` is true, none of the three rules acts: no
-Google purchase, no Phase 2 job and no Phase 3 job is created. The paused gate
-is checked inside each rule's transaction, and no rule ever resumes the queue;
-only an explicit **Resume** changes it.
+The Phase 3 Master Board card shows `harvested_total` (all `state='harvested'`
+rows, including downloaded/archived ones) as its main figure and reports the
+live non-deleted `harvested` bin separately (`Trong kho`). Its meta line also
+shows `pending_download` (succeeded, not yet exported jobs) and failed/canceled
+job counts; these counter meanings do not change on download.
 
-**Download** in Runner Phase 3 marks the exported jobs downloaded and archives
-their harvested rows, so they leave the pending bin, but archived harvested
-rows still count toward `phase3_target`. Saving a Phase 3 runner editor sends
-one `PUT /api/v3/runners/{id}` request carrying name, state, workers and
-optional `proxies`; validation or database failure rolls the whole edit back.
-The saved name is authoritative: a reconnect keeps it unless `runner.hello`
-explicitly sends `name_changed: true`, and `runner.welcome` returns the
-resulting stored name.
+When `phase3.queue_state.paused` is true (or that singleton row is missing),
+none of the three rules acts: no Google profile/buy call, no Phase 2 job and no
+Phase 3 job is created. The paused gate is checked inside each rule's
+transaction with `FOR SHARE`, so a pause cannot return while an in-flight
+automation transaction is still about to create work after the pause commit,
+and no rule ever resumes the queue; only an explicit **Resume** changes it.
+
+**Download** (`GET /api/v3/jobs/export`, also triggered by **Download** in the
+UI) exports only `succeeded` jobs with `downloaded_at IS NULL`, marks them
+downloaded, and archives their harvested rows in one transaction, so they leave
+the live/pending bin and are never exported again. Archived harvested rows still
+count toward `phase3_target`, so downloading alone never triggers replacement
+copies.
+
+### Phase 3 runner live sync
+
+The Master Board runner editor and the Phase 3 Admin share one revisioned
+confirmed configuration per runner (stable runner UUID): display name,
+ready/maintenance state, worker limit `1-10` and the ordered proxy list. A
+worker limit of `0` is rejected everywhere; maintenance is the explicit stop.
+Runtime connection and active-job status are reported separately and never
+change the configuration revision.
+
+- `GET /api/v3/runners/{id}/snapshot` returns the confirmed snapshot with
+  `config_revision`, `config` (`name`, `state`, `worker_limit`, `proxies`),
+  `proxy_sha256`, runtime status and the latest sync operation state.
+- `GET /api/v3/events` streams snapshot changes over SSE (`event: snapshot`
+  with `{seq, snapshot}`), starting with the current snapshots and sending
+  keepalives every 15 seconds.
+- Saving the editor sends `POST /api/v3/runners/{id}/config` with
+  `{base_revision, origin, name, state, worker_limit, proxies}` (`proxies` is an
+  array of lines or a newline-separated string, including `[]` for an empty
+  pool). A successful request returns `202` with the pending operation and
+  snapshot. The server pushes `runner.config.apply` to a connected Admin that
+  advertises the `config_sync` capability and commits the new revision only
+  after the Admin returns `runner.config.apply_ack` with the applied proxy
+  hash and count.
+- Stale revisions return `409 revision_conflict` with `current_revision` and
+  `current_snapshot`. Offline runners, an Admin without `config_sync`, and a
+  runner with a pending operation return `409 runner_offline`,
+  `admin_upgrade_required` and `operation_pending` respectively.
+- A NACK, disconnect, 30-second timeout or server restart fails a pending
+  operation while leaving the confirmed snapshot unchanged. Reconnecting
+  runners receive the confirmed snapshot in `runner.welcome` and must
+  acknowledge it (`runner.snapshot_ack`) before requesting jobs or submitting
+  changes. Proxy hashing uses the trimmed ordered non-empty LF lines plus a
+  trailing newline, so an empty pool is valid and converges to `proxies: []`.
+- The saved name is authoritative: a reconnect keeps the confirmed name unless
+  `runner.hello` explicitly sends `name_changed: true`; `runner.welcome`
+  returns the snapshot and stored name. The legacy `PUT /api/v3/runners/{id}`
+  remains an atomic direct edit. Legacy Admins without `config_sync` continue
+  to connect and run jobs.
+
+The live-sync tables and `config_revision` are added by migration
+`021_phase3_runner_config_sync.sql` (additive only).
 
 ## API
 

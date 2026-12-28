@@ -77,13 +77,21 @@ One more button in the tab bar, one page, one script file. The page has:
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
   no progress events.
-- **Runners:** one row per machine: name, connected, active jobs of slots,
-  CPU and RAM, last seen. **New runner** is not needed: a machine registers
-  itself with its name and its number of worker sessions, as the main runners
-  do. Edit saves name, state, workers and optional proxies in one
-  `PUT /api/v3/runners/{id}` transaction. The stored name is authoritative: a
-  reconnect keeps it unless `runner.hello` sends `name_changed: true`, and
-  `runner.welcome` returns the stored name so the machine adopts the edit.
+- **Runners:** one row per machine: name, connected, ready/maintenance,
+  active jobs of configured worker limit, proxy count, CPU and RAM, last seen.
+  **New runner** is not needed: a machine registers itself with its name and
+  worker limit. The Board editor and the Phase 3 Admin stay in sync through
+  the revisioned snapshot API below: the editor saves name, state, worker
+  limit `1-10` and the ordered proxy list (`[]` is valid) from the snapshot
+  revision it loaded; the server pushes the change to the connected Admin and
+  commits the new revision only after the Admin confirms the applied proxy
+  hash/count. Confirmed state stays intact when applying fails, the runner is
+  offline, the Admin lacks `config_sync`, or a revision is stale. Runtime
+  connection and active-job counts are shown separately and do not bump the
+  revision. The stored name is authoritative: a reconnect keeps it unless
+  `runner.hello` sends `name_changed: true`, and `runner.welcome` returns the
+  confirmed snapshot and name so the machine adopts them. The legacy
+  `PUT /api/v3/runners/{id}` remains an atomic direct edit.
 - **Download:** writes the `username:password:cookie` lines of the
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the
@@ -91,7 +99,10 @@ One more button in the tab bar, one page, one script file. The page has:
   Downloaded accounts leave the pending bin but still count toward the total
   harvested target (`GET /api/v1/roblox-accounts/summary` field
   `harvested_total`); `GET /api/v3/summary` reports `pending_download` for
-  succeeded jobs not yet exported.
+  succeeded jobs not yet exported. On Master Board the large Phase 3 number is
+  `harvested_total` (including downloaded/archived rows), while `Trong kho`
+  shows live non-deleted `state='harvested'` rows; download never changes those
+  counter definitions.
 - **Master Board automation:** the server evaluates `auto_buy_below` (available
   Google accounts, `state='available'` and not archived, below threshold → buy
   the shortfall from Mailedu capped at `floor(balance / 126 VND)`), `auto_reg_below`
@@ -101,10 +112,14 @@ One more button in the tab bar, one page, one script file. The page has:
   harvested accounts, `state='harvested'` including downloaded/archived rows,
   below target → copy consistent accounts to Phase 3 jobs for the shortfall
   minus active copied jobs, with `max_attempts=1`; failed jobs are not retried
-  automatically). A threshold of `0` disables that rule. While
-  `phase3.queue_state.paused` is true none of the three rules acts, and no rule
-  ever resumes the queue; only an explicit Resume changes it. Each rule runs in
-  one transaction under an advisory lock, so repeated ticks create no duplicates.
+  automatically, though a later deficit may copy different eligible accounts).
+  A threshold of `0` disables that rule before any external call or job insert.
+  While `phase3.queue_state.paused` is true (or that singleton row is missing)
+  none of the three rules acts, and no rule ever resumes the queue; only an
+  explicit Resume changes it. Each rule checks `paused ... FOR SHARE` inside its
+  own transaction under a distinct advisory lock, so Pause waits for an
+  in-flight rule, a completed Pause blocks subsequent automation transactions,
+  and repeated or concurrent ticks create no duplicates.
 
 ## 4. Data
 
@@ -117,17 +132,45 @@ CREATE SCHEMA phase3;
 CREATE TABLE phase3.runners (
     id uuid PRIMARY KEY,
     name text NOT NULL,
+    state text NOT NULL DEFAULT 'ready'
+        CHECK (state IN ('ready', 'maintenance')),
     os text NOT NULL DEFAULT '',
     connected boolean NOT NULL DEFAULT false,
-    slot_limit integer NOT NULL DEFAULT 1 CHECK (slot_limit BETWEEN 0 AND 10),
+    slot_limit integer NOT NULL DEFAULT 1 CHECK (slot_limit BETWEEN 1 AND 10),
     active_slots integer NOT NULL DEFAULT 0 CHECK (active_slots >= 0),
     app_version text NOT NULL DEFAULT '',
     capabilities jsonb NOT NULL DEFAULT '[]',
+    proxy_cursor integer NOT NULL DEFAULT 0,
+    config_revision bigint NOT NULL DEFAULT 1,
     cpu_percent double precision NOT NULL DEFAULT 0,
     memory_percent double precision NOT NULL DEFAULT 0,
     last_seen_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE phase3.runner_proxies (
+    runner_id uuid NOT NULL REFERENCES phase3.runners(id) ON DELETE CASCADE,
+    line_no integer NOT NULL,
+    proxy text NOT NULL,
+    PRIMARY KEY (runner_id, line_no)
+);
+
+CREATE TABLE phase3.runner_config_operations (
+    id uuid PRIMARY KEY,
+    runner_id uuid NOT NULL REFERENCES phase3.runners(id) ON DELETE CASCADE,
+    base_revision bigint NOT NULL,
+    origin text NOT NULL CHECK (origin IN ('board', 'admin')),
+    config jsonb NOT NULL,
+    proxy_sha256 text NOT NULL,
+    status text NOT NULL CHECK (status IN ('pending', 'confirmed', 'failed')),
+    error text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz
+);
+CREATE UNIQUE INDEX phase3_runner_config_operations_pending_idx
+    ON phase3.runner_config_operations(runner_id) WHERE status = 'pending';
+CREATE INDEX phase3_runner_config_operations_runner_idx
+    ON phase3.runner_config_operations(runner_id, created_at DESC, id DESC);
 
 CREATE TABLE phase3.jobs (
     id uuid PRIMARY KEY,
@@ -211,7 +254,12 @@ differences are the address and the tables behind them.
 
 | Machine sends | Server answers |
 |---|---|
-| `runner.hello` | `runner.welcome` (returns the stored `name`) |
+| `runner.hello` (capabilities may include `config_sync`) | `runner.welcome` with `{name, snapshot}` (the confirmed snapshot) |
+| `runner.snapshot_ack` with `{runner_id, config_revision}` | none; required once per connection before `runner.ready` or `runner.config.update` when `config_sync` is advertised |
+| `runner.config.update` with `{base_revision, origin?, name, state, worker_limit, proxies}` | `runner.config_status` (`pending` with `operation_id` and snapshot, or `failed` with error and current snapshot); then `runner.config.apply` is pushed to the connection |
+| `runner.config.apply_ack` with `{operation_id, proxy_sha256, proxy_count}` | `runner.snapshot` (new confirmed snapshot) and `runner.config_status` `confirmed` |
+| `runner.config.apply_nack` with `{operation_id, error}` | `runner.snapshot` (unchanged confirmed snapshot) and `runner.config_status` `failed` |
+| `runner.runtime` with `{cpu_percent, memory_percent}` | none; updates live runtime status without bumping `config_revision` |
 | `runner.ready` | `job.assign` with the job and its cookie in the payload, or `runner.idle` |
 | `runner.heartbeat`, with or without an attempt id | `runner.heartbeat_ack` |
 | `job.ack` | none |
@@ -241,6 +289,31 @@ flag is true; the machine sets it only after a local rename. This lets the
 Master Board rename a runner without a reconnect overwriting it, while the
 welcome payload lets the reconnecting machine adopt the saved name.
 
+Live configuration sync is negotiated by the `config_sync` capability. Servers
+keep old Admins working when it is absent (they run jobs normally, but Board
+configuration changes return `409 admin_upgrade_required`). For a capable
+Admin the server sends the confirmed snapshot in `runner.welcome`; the Admin
+applies it, answers `runner.snapshot_ack`, and only then may request jobs. If
+the acknowledged revision is stale, the server replies with
+`runner.config_status failed` (`snapshot revision mismatch`) and resends
+`runner.snapshot`.
+
+A configuration change is one pending operation per runner. `runner.config.apply`
+carries `{operation_id, runner_id, base_revision, config, proxy_sha256}`. The
+Admin applies the ordered proxy lines through its live proxy manager, adjusts
+the worker manager without cancelling active jobs (lowering the limit drains
+new leases; raising it starts workers; maintenance stops ready requests),
+verifies the applied proxy hash and count, and answers with
+`runner.config.apply_ack`. Only then does the server commit the new name,
+state, worker limit and proxy rows and bump `config_revision`. A hash/count
+mismatch, NACK, disconnect, timeout (30 seconds) or server restart marks the
+operation failed and publishes the unchanged confirmed snapshot. Replayed
+`runner.config.apply` messages are answered from the Admin's operation cache.
+`runner.config.apply_ack` and `runner.config.apply_nack` are the only commit
+signals; heartbeats and `runner.runtime` never change the configuration
+revision. Proxy hashes are SHA-256 of the ordered trimmed non-empty lines
+joined with `\n` plus a trailing `\n`; an empty list hashes `\n` and is valid.
+
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
 `phase3` tables. The connection loop exists once.
@@ -263,10 +336,13 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | Method and path | Purpose |
 |---|---|
 | `GET /api/v3/summary` | Counts per state plus `pending_download` (succeeded jobs not yet exported) |
-| `GET /api/v3/runners` | List runners |
-| `PUT /api/v3/runners/{id}` | Body `{name, state, workers, proxies?}`; one atomic edit, optional `proxies` replaces the runner's proxy list |
+| `GET /api/v3/runners` | List runners (includes live `proxy_count`) |
+| `GET /api/v3/runners/{id}/snapshot` | Confirmed snapshot `{runner_id, config_revision, config, proxy_sha256, runtime, sync, created_at}` |
+| `POST /api/v3/runners/{id}/config` | Body `{base_revision, origin?, name, state, worker_limit, proxies}` (`proxies` array or newline text, `[]` valid); validates and creates a pending operation (202 `{operation, snapshot}`); conflicts return 409 `revision_conflict` with `current_revision` and `current_snapshot`, or `runner_offline`, `admin_upgrade_required`, `operation_pending` |
+| `PUT /api/v3/runners/{id}` | Legacy atomic edit: body `{name, state, workers, proxies?}`; bumps `config_revision` |
 | `GET /api/v3/runners/{id}/proxies` | Runner proxy list as text |
 | `PUT /api/v3/runners/{id}/proxies` | Replace the runner proxy list |
+| `GET /api/v3/events` | SSE stream of snapshot changes: initial `event: snapshot` `{seq, snapshot}` per runner, then one per change; 15-second keepalive comments |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
 | `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `limit` caps the non-empty rows processed (0 or omitted means all); returns inserted, duplicates, ignored and rejected lines |
 | `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, and archive the sources; returns the number inserted |
@@ -286,14 +362,23 @@ The queue pause gate is server-side and does not cancel or interrupt attempts al
 
 ## 7. Layout in the repository
 
-- `internal/store/migrations/009_phase3.sql`: the schema in section 4.
+- `internal/store/migrations/009_phase3.sql`: the base schema in section 4.
 - `internal/store/migrations/010_phase3_consume.sql`: heals main accounts copied
   by older servers.
-- `internal/phase3/store.go`: the store operations over the `phase3` tables,
-  implementing `runnerhub.Store`.
-- `internal/httpapi/phase3.go`: the HTTP routes and the Phase 3 WebSocket
-  endpoint bound to the Phase 3 store.
-- `internal/httpapi/phase3_test.go`: database-backed API and protocol tests.
+- `internal/store/migrations/018_phase3_runner_proxies.sql`: ordered runner
+  proxy rows and `proxy_cursor`.
+- `internal/store/migrations/019_phase3_runner_state.sql`: ready/maintenance.
+- `internal/store/migrations/020_phase3_runner_workers.sql` and
+  `021_phase3_runner_config_sync.sql`: worker limit `1-10` and revisioned live
+  configuration sync (`config_revision`, `runner_config_operations`).
+- `internal/phase3/store.go`, `internal/phase3/configsync.go`,
+  `internal/phase3/events.go`: the Phase 3 store operations, revisioned
+  snapshots/operations and the event broker.
+- `internal/httpapi/phase3.go`: the HTTP routes, snapshot/config endpoints,
+  SSE event stream and the Phase 3 WebSocket endpoint bound to the Phase 3
+  store.
+- `internal/httpapi/phase3_test.go`, `masterboard_auto_test.go`,
+  `live_sync_test.go`: database-backed API, automation and live-sync tests.
 - `internal/httpapi/web/phase3.js`, `phase3.css`: the tab. The main
   `index.html` gains one tab button, one section and one script tag.
 - `cmd/server/main.go`: mounts the Phase 3 routes and endpoint; the lease
