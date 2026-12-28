@@ -99,12 +99,28 @@
 
 .mb-stat {
     align-items: center;
+    justify-content: space-between;
+    min-height: 200px;
     text-align: center;
     cursor: default;
 }
 
+.mb-stat > h2 {
+    font-size: 15px;
+    letter-spacing: 0.12em;
+}
+
 .mb-stat > h2::before {
     content: none;
+}
+
+.mb-stat-middle {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
 }
 
 .mb-threshold {
