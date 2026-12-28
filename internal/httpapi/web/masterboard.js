@@ -517,15 +517,9 @@
         const googleEl = $("mb-google-bin");
         const phase2El = $("mb-phase2-bin");
         const phase3El = $("mb-phase3-bin");
-        const phase3Meta = $("mb-phase3-meta");
         if (googleEl) googleEl.textContent = Number(google.available || 0).toLocaleString();
         if (phase2El) phase2El.textContent = Number(roblox.persistent || 0).toLocaleString();
         if (phase3El) phase3El.textContent = Number(phase3.pending_download || 0).toLocaleString();
-        if (phase3Meta) {
-            const liveBin = Number(roblox.harvested || 0).toLocaleString();
-            const failed = (Number(phase3.failed || 0) + Number(phase3.canceled || 0)).toLocaleString();
-            phase3Meta.textContent = `Trong kho: ${liveBin} · Lỗi/Hủy: ${failed}`;
-        }
     }
 
     async function loadBoard() {

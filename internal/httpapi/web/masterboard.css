@@ -103,10 +103,12 @@
     cursor: default;
 }
 
-.mb-stat-meta {
+.mb-stat-unit {
     color: var(--muted);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
+    font-family: inherit;
+    font-size: 0.32em;
+    font-weight: 500;
+    letter-spacing: 0;
 }
 
 .mb-threshold {

@@ -104,8 +104,9 @@ One more button in the tab bar, one page, one script file. The page has:
   and the target count. Downloading lowers it, so the next automation tick may
   copy replacement Phase 3 jobs from eligible consistent accounts. The main
   summary still exposes archive-inclusive `harvested_total` and `phase2_bin`
-  for other consumers, while the Phase 3 card's `Trong kho` shows live
-  non-deleted `state='harvested'` rows.
+  for other consumers; the Phase 3 card shows only `pending_download` (with
+  the `acc` unit, like the other Master Board bin cards), **Download**, and its
+  `Tự reg ở ngưỡng:` threshold.
 - **Master Board automation:** the server evaluates `auto_buy_below` (available
   Google accounts, `state='available'` and not archived, below threshold → buy
   the shortfall from Mailedu capped at `floor(balance / 126 VND)`), `auto_reg_below`
