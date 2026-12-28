@@ -159,7 +159,9 @@ everyday workflow without using the API directly:
   name, a round connected light, ready/maintenance, proxy count and **Edit**,
   sorted ready before maintenance, connected before disconnected, then by name.
   The server evaluates these thresholds every 15 seconds; setting a threshold
-  to 0 disables that rule.
+  to 0 disables that rule. While Master Board is visible, the browser refreshes
+  money every 10s (and re-fetches Google mail if the balance changed), Google
+  mail every 5s, and Acc Phase 2 and Acc phase 3 every 2s.
 - **Import** remains an add-only JSON path for smaller imports; Roblox import
   can mark rows as harvested or consistent.
 - **Download** links to the Runner and Bypass cookie apps and their guides. Each

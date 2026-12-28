@@ -2,6 +2,8 @@
     let busy = false;
     let lastMoney = null;
     let refreshTimer = null;
+    const inflight = { money: false, google: false, phase2: false, phase3: false };
+    const POLL_INTERVALS = { money: 10000, google: 5000, bins: 2000 };
     let settingsLoaded = false;
     let settingsSaving = false;
     let phase3Runners = [];
@@ -513,32 +515,92 @@
         }
     }
 
-    function renderBin(google, roblox, phase3) {
+    function renderGoogleBin(google) {
         const googleEl = $("mb-google-bin");
-        const phase2El = $("mb-phase2-bin");
-        const phase3El = $("mb-phase3-bin");
         if (googleEl) googleEl.textContent = Number(google.available || 0).toLocaleString();
+    }
+
+    function renderPhase2Bin(roblox) {
+        const phase2El = $("mb-phase2-bin");
         if (phase2El) phase2El.textContent = Number(roblox.persistent || 0).toLocaleString();
+    }
+
+    function renderPhase3Bin(phase3) {
+        const phase3El = $("mb-phase3-bin");
         if (phase3El) phase3El.textContent = Number(phase3.pending_download || 0).toLocaleString();
+    }
+
+    async function refreshMoney() {
+        if (inflight.money) return;
+        inflight.money = true;
+        try {
+            const { data } = await api("/api/v1/masterboard/money");
+            const previous = lastMoney === null ? null : Number(lastMoney.money);
+            const next = data || null;
+            const changed = previous !== null && next !== null && Number(next.money) !== previous;
+            lastMoney = next;
+            renderMoney();
+            if (changed) refreshGoogle();
+        } catch (error) {
+            const metaEl = $("mb-money-meta");
+            if (metaEl && lastMoney === null) {
+                metaEl.replaceChildren(el("span", { class: "mb-money-error", text: error.message }));
+            }
+        } finally {
+            inflight.money = false;
+        }
+    }
+
+    async function refreshGoogle() {
+        if (inflight.google) return;
+        inflight.google = true;
+        try {
+            const { data } = await api("/api/v1/google-accounts/summary");
+            renderGoogleBin(data || {});
+        } catch (error) {
+        } finally {
+            inflight.google = false;
+        }
+    }
+
+    async function refreshPhase2() {
+        if (inflight.phase2) return;
+        inflight.phase2 = true;
+        try {
+            const { data } = await api("/api/v1/roblox-accounts/summary");
+            renderPhase2Bin(data || {});
+        } catch (error) {
+        } finally {
+            inflight.phase2 = false;
+        }
+    }
+
+    async function refreshPhase3() {
+        if (inflight.phase3) return;
+        inflight.phase3 = true;
+        try {
+            const { data } = await api("/api/v3/summary");
+            renderPhase3Bin(data || {});
+        } catch (error) {
+        } finally {
+            inflight.phase3 = false;
+        }
     }
 
     async function loadBoard() {
         if (busy) return;
         busy = true;
         try {
-            const [moneyResult, googleResult, robloxResult, phase3Result, phase2RunnersResult, phase3RunnersResult] = await Promise.allSettled([
-                api("/api/v1/masterboard/money"),
-                api("/api/v1/google-accounts/summary"),
-                api("/api/v1/roblox-accounts/summary"),
-                api("/api/v3/summary"),
+            const [phase2RunnersResult, phase3RunnersResult] = await Promise.allSettled([
                 api("/api/v1/runners"),
                 api("/api/v3/runners"),
                 loadSettings(),
                 loadPhase3Toggle(),
+                refreshMoney(),
+                refreshGoogle(),
+                refreshPhase2(),
+                refreshPhase3(),
             ]);
-            const google = googleResult.status === "fulfilled" ? (googleResult.value.data || {}) : {};
-            const roblox = robloxResult.status === "fulfilled" ? (robloxResult.value.data || {}) : {};
-            const phase3 = phase3Result.status === "fulfilled" ? (phase3Result.value.data || {}) : {};
             const phase2Runners = phase2RunnersResult.status === "fulfilled" ? ((phase2RunnersResult.value.data || {}).items || []) : [];
             const loadedPhase3Runners = phase3RunnersResult.status === "fulfilled" ? ((phase3RunnersResult.value.data || {}).items || []) : [];
             if (phase3RunnersResult.status === "fulfilled") {
@@ -547,19 +609,8 @@
                     return snap ? runnerFromSnapshot(snap, runner) : runner;
                 });
             }
-            renderBin(google, roblox, phase3);
             renderRunners("mb-runners-phase2", phase2Runners, "Chưa có runner Phase 2.");
             renderRunners("mb-runners-phase3", phase3Runners, "Chưa có runner Phase 3.");
-
-            if (moneyResult.status === "fulfilled") {
-                lastMoney = moneyResult.value.data || null;
-                renderMoney();
-            } else {
-                const metaEl = $("mb-money-meta");
-                if (metaEl) {
-                    metaEl.replaceChildren(el("span", { class: "mb-money-error", text: moneyResult.reason.message }));
-                }
-            }
         } finally {
             busy = false;
         }
@@ -594,6 +645,18 @@
             if (mbVisible()) loadBoard();
             scheduleRefresh();
         }, 30000);
+        setInterval(() => {
+            if (mbVisible()) refreshMoney();
+        }, POLL_INTERVALS.money);
+        setInterval(() => {
+            if (mbVisible()) refreshGoogle();
+        }, POLL_INTERVALS.google);
+        setInterval(() => {
+            if (mbVisible()) {
+                refreshPhase2();
+                refreshPhase3();
+            }
+        }, POLL_INTERVALS.bins);
     }
 
     $("mb-auto-buy").addEventListener("change", saveSettings);
