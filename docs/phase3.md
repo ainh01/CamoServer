@@ -100,13 +100,16 @@ One more button in the tab bar, one page, one script file. The page has:
   the format of `accounts.txt`, and moves their copied accounts to the
   archive in the same transaction. A downloaded job is never returned again.
   `GET /api/v3/summary` reports `pending_download` for succeeded jobs not yet
-  exported, and that pending count is the Master Board **Acc phase 3** figure
-  and the target count. Downloading lowers it, so the next automation tick may
+  exported, and `pending_download` plus active copied jobs is the automation
+  target count. Downloading lowers it, so the next automation tick may
   copy replacement Phase 3 jobs from eligible consistent accounts. The main
   summary still exposes archive-inclusive `harvested_total` and `phase2_bin`
   for other consumers; the Phase 3 card uses an `h2` headline (`Acc phase 3`)
-  and shows only `pending_download`, **Download** directly below the count,
-  and its `Tự reg ở ngưỡng:` threshold, with no unit label. Phase 3 runner rows
+  shows live non-archived harvested Roblox accounts (`roblox.harvested`,
+  `state='harvested' AND deleted_at IS NULL`, like the Roblox accounts Harvested
+  export box), with **Download** directly below the count and its `Tự reg ở
+  ngưỡng:` threshold, and no unit label. Acc Phase 2 shows live non-archived
+  consistent accounts (`roblox.persistent`). Phase 3 runner rows
   align light, ready/maintenance badge, proxy count and **Edit** in fixed
   columns.
 - **Master Board automation:** the server evaluates `auto_buy_below` (available

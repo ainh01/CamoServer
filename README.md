@@ -214,9 +214,14 @@ ticks or concurrent server requests cannot duplicate work:
   jobs are never retried or requeued automatically. `0` disables this rule.
 
 The three Master Board bin cards use `h2` headlines (`Google mail`, `Acc Phase
-2`, `Acc phase 3`) and show only the bare count. The Phase 3 card shows
-`pending_download`, with **Download** directly below the count and its `Tự reg
-ở ngưỡng:` threshold at the bottom. Phase 3 runner rows align light,
+2`, `Acc phase 3`) and show only the bare count. Acc Phase 2 shows live
+non-archived consistent accounts (`roblox.persistent`), and Acc phase 3 shows
+live non-archived harvested accounts (`roblox.harvested`, `state='harvested'
+AND `deleted_at IS NULL`, matching the Roblox accounts Harvested export box),
+with **Download** directly below the count and its `Tự reg
+ở ngưỡng:` threshold at the bottom. The automation target `phase3_target` still
+counts `pending_download` plus active copied jobs independently of that card
+figure. Phase 3 runner rows align light,
 ready/maintenance badge, proxy count and **Edit** in fixed columns. The
 summary API still exposes archive-inclusive counters such as `harvested_total`
 and `phase2_bin`, but the card and `phase3_target` use pending-download work,

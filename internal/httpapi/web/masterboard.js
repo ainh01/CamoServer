@@ -2,7 +2,7 @@
     let busy = false;
     let lastMoney = null;
     let refreshTimer = null;
-    const inflight = { money: false, google: false, phase2: false, phase3: false };
+    const inflight = { money: false, google: false, roblox: false };
     const POLL_INTERVALS = { money: 10000, google: 5000, bins: 2000 };
     let settingsLoaded = false;
     let settingsSaving = false;
@@ -520,14 +520,11 @@
         if (googleEl) googleEl.textContent = Number(google.available || 0).toLocaleString();
     }
 
-    function renderPhase2Bin(roblox) {
+    function renderRobloxBins(roblox) {
         const phase2El = $("mb-phase2-bin");
-        if (phase2El) phase2El.textContent = Number(roblox.persistent || 0).toLocaleString();
-    }
-
-    function renderPhase3Bin(phase3) {
         const phase3El = $("mb-phase3-bin");
-        if (phase3El) phase3El.textContent = Number(phase3.pending_download || 0).toLocaleString();
+        if (phase2El) phase2El.textContent = Number(roblox.persistent || 0).toLocaleString();
+        if (phase3El) phase3El.textContent = Number(roblox.harvested || 0).toLocaleString();
     }
 
     async function refreshMoney() {
@@ -563,27 +560,15 @@
         }
     }
 
-    async function refreshPhase2() {
-        if (inflight.phase2) return;
-        inflight.phase2 = true;
+    async function refreshRobloxBins() {
+        if (inflight.roblox) return;
+        inflight.roblox = true;
         try {
             const { data } = await api("/api/v1/roblox-accounts/summary");
-            renderPhase2Bin(data || {});
+            renderRobloxBins(data || {});
         } catch (error) {
         } finally {
-            inflight.phase2 = false;
-        }
-    }
-
-    async function refreshPhase3() {
-        if (inflight.phase3) return;
-        inflight.phase3 = true;
-        try {
-            const { data } = await api("/api/v3/summary");
-            renderPhase3Bin(data || {});
-        } catch (error) {
-        } finally {
-            inflight.phase3 = false;
+            inflight.roblox = false;
         }
     }
 
@@ -598,8 +583,7 @@
                 loadPhase3Toggle(),
                 refreshMoney(),
                 refreshGoogle(),
-                refreshPhase2(),
-                refreshPhase3(),
+                refreshRobloxBins(),
             ]);
             const phase2Runners = phase2RunnersResult.status === "fulfilled" ? ((phase2RunnersResult.value.data || {}).items || []) : [];
             const loadedPhase3Runners = phase3RunnersResult.status === "fulfilled" ? ((phase3RunnersResult.value.data || {}).items || []) : [];
@@ -653,8 +637,7 @@
         }, POLL_INTERVALS.google);
         setInterval(() => {
             if (mbVisible()) {
-                refreshPhase2();
-                refreshPhase3();
+                refreshRobloxBins();
             }
         }, POLL_INTERVALS.bins);
     }

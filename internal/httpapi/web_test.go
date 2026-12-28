@@ -57,6 +57,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"Google mail",
 		"Acc Phase 2",
 		"Acc phase 3",
+		"state=harvested và chưa lưu trữ",
 		"Tự mua ở ngưỡng:",
 		"Tự reg ở ngưỡng:",
 		"Tự reg ở ngưỡng:",
@@ -84,13 +85,13 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		t.Error("runner editor dialog must live outside the hidden page sections so Phase 3 can open it")
 	}
 	masterboard := read("/masterboard.js")
-	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshPhase2", "refreshPhase3"} {
+	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshRobloxBins"} {
 		if !strings.Contains(masterboard, want) {
 			t.Errorf("masterboard.js is missing live counter refresh logic %q", want)
 		}
 	}
-	if !strings.Contains(masterboard, "phase3.pending_download") || strings.Contains(masterboard, "roblox.harvested_total") || strings.Contains(masterboard, "roblox.phase2_bin") {
-		t.Error("masterboard.js must use phase3.pending_download for Phase 3 and keep archived counters out of the cards")
+	if !strings.Contains(masterboard, "roblox.persistent") || !strings.Contains(masterboard, "roblox.harvested ||") || strings.Contains(masterboard, "roblox.harvested_total") || strings.Contains(masterboard, "roblox.phase2_bin") {
+		t.Error("masterboard.js must show live non-archived persistent as Acc Phase 2 and live non-archived harvested as Acc phase 3")
 	}
 	for name, body := range map[string]string{"masterboard.js": masterboard, "phase3.js": read("/phase3.js")} {
 		if !strings.Contains(body, "downloaded accounts left the pending bin") || !strings.Contains(body, "no longer count toward the Phase 3 target") {
