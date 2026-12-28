@@ -1,4 +1,3 @@
-"""Browser checks against embedded assets, with no live API or database."""
 import json
 import re
 import unittest
@@ -9,12 +8,10 @@ from playwright.sync_api import expect, sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / 'internal/httpapi/web'
 
-
 def luminance(rgb):
     channels = [int(c) / 255 for c in re.findall(r'\d+', rgb)]
     linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in channels]
     return sum(a * b for a, b in zip(linear, (.2126, .7152, .0722)))
-
 
 class Dashboard(unittest.TestCase):
     def setUp(self):
@@ -41,8 +38,6 @@ class Dashboard(unittest.TestCase):
              'docs_url': 'https://vtask.fun/HZcE03', 'updated_at': '2026-12-20T18:00:00Z'},
         ]
         self.page.route('**/*', self.respond)
-        # Tests trigger refreshes explicitly; background polling would hide
-        # out-of-order responses before an assertion can observe them.
         self.page.add_init_script('window.setInterval = () => 0;')
         self.page.goto('http://dashboard.test/')
         self.page.wait_for_function('state.lastLoaded > 0 && !state.busy', timeout=3000)
@@ -453,7 +448,6 @@ class Dashboard(unittest.TestCase):
                     }''', selector)
                     low, high = sorted(map(luminance, colors))
                     self.assertGreaterEqual((high + .05) / (low + .05), 4.5)
-
 
 if __name__ == '__main__':
     unittest.main()

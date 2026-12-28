@@ -70,14 +70,18 @@ type Runner struct {
 	ID            uuid.UUID  `json:"id"`
 	Name          string     `json:"name"`
 	OS            string     `json:"os"`
+	State         string     `json:"state"`
 	Connected     bool       `json:"connected"`
 	Capabilities  []string   `json:"capabilities"`
 	SlotLimit     int        `json:"slot_limit"`
+	Workers       int        `json:"workers"`
 	ActiveSlots   int        `json:"active_slots"`
 	AppVersion    string     `json:"app_version"`
 	CPUPercent    float64    `json:"cpu_percent"`
 	MemoryPercent float64    `json:"memory_percent"`
 	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	Proxy         string     `json:"proxy,omitempty"`
+	ProxyCount    int        `json:"proxy_count"`
 	CreatedAt     time.Time  `json:"created_at"`
 }
 

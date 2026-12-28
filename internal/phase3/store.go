@@ -1,7 +1,3 @@
-// Package phase3 is Runner Phase 3: accounts completed in the Roblox client
-// on machines behind a VPN. The tables live in the phase3 schema and nothing
-// in public references them. The store implements runnerhub.Store, so the
-// runner protocol is the one of the main app.
 package phase3
 
 import (
@@ -25,6 +21,28 @@ import (
 )
 
 const MaxImportAccounts = 100000
+const MaxRunnerProxies = 100000
+
+func ParseRunnerProxies(text string) ([]string, error) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	proxies := make([]string, 0, len(lines))
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if _, err := domain.ParseProxyLine(line, "http"); err != nil {
+			return nil, fmt.Errorf("proxy line %d: %s", i+1, err.Error())
+		}
+		proxies = append(proxies, line)
+	}
+	if len(proxies) > MaxRunnerProxies {
+		return nil, fmt.Errorf("at most %d proxies per runner", MaxRunnerProxies)
+	}
+	return proxies, nil
+}
 
 var (
 	ErrNoJob    = store.ErrNoJob
@@ -36,9 +54,6 @@ type Store struct {
 	DB *pgxpool.Pool
 }
 
-// NewStore wraps the server's pool. The migrations of the store package
-// create the phase3 schema. No WebSocket survives a process restart, so
-// every stored connected flag is stale.
 func NewStore(db *pgxpool.Pool) (*Store, error) {
 	ctx := context.Background()
 	tx, err := db.Begin(ctx)
@@ -46,8 +61,7 @@ func NewStore(db *pgxpool.Pool) (*Store, error) {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	// No WebSocket survives a process restart: every stored connection is
-	// stale, and the work it held must be queued again immediately.
+
 	if err := requeueActiveJobs(ctx, tx, nil, nil, "server_restarted", "server restarted; attempt requeued"); err != nil {
 		return nil, err
 	}
@@ -62,7 +76,6 @@ func NewStore(db *pgxpool.Pool) (*Store, error) {
 
 const jobColumns = `id,type,state,requested_runner_id,runner_id,roblox_account_id,payload,result,attempt_number,max_attempts,active_attempt_id,cancel_requested,error_code,error_message,created_at,started_at,finished_at`
 
-// Job is a Phase 3 job. The main app job type has no per-job attempt limit.
 type Job struct {
 	domain.Job
 	MaxAttempts int  `json:"max_attempts"`
@@ -102,9 +115,6 @@ func cookieHash(cookie string) string {
 
 var cookieChunkRE = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
 
-// cookieUID reads the account uid from the base64 protobuf inside a Roblox
-// warning cookie. It mirrors the identity parse the machines use so the server
-// can check a runner's verified_uid against the job's own cookie.
 func cookieUID(cookie string) string {
 	for _, chunk := range cookieChunkRE.FindAllString(cookie, -1) {
 		chunk = strings.TrimLeft(chunk, "_")
@@ -146,8 +156,6 @@ func cookieLabelUID(raw []byte) string {
 	return ""
 }
 
-// ---------------------------------------------------------------- runner protocol
-
 func hasCapability(caps []string, want string) bool {
 	for _, c := range caps {
 		if c == want {
@@ -161,11 +169,12 @@ func (s *Store) RunnerHello(ctx context.Context, id uuid.UUID, name, os, version
 	return s.RunnerHelloResume(ctx, id, name, os, version, slots, capabilities, nil)
 }
 
-// RunnerHelloResume registers a runner. When activeAttemptIDs is non-nil the
-// runner still owns those in-flight attempts (it only lost its WebSocket and
-// kept its workers running), so only attempts it no longer holds are requeued.
 func (s *Store) RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string) error {
-	name, err := store.RunnerRegistration(id, name, os, slots)
+	return s.RunnerHelloResumeName(ctx, id, name, os, version, slots, capabilities, activeAttemptIDs, false)
+}
+
+func (s *Store) RunnerHelloResumeName(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string, nameChanged bool) error {
+	name, err := store.RunnerRegistration(id, name, os, 2)
 	if err != nil {
 		return err
 	}
@@ -186,8 +195,7 @@ func (s *Store) RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, v
 		return err
 	}
 	defer tx.Rollback(ctx)
-	// Legacy runners forget in-memory attempts on reconnect: requeue everything
-	// they held. Resume-capable runners pass the exact attempt IDs they kept.
+
 	if err := requeueActiveJobs(ctx, tx, &id, keep, "runner_reconnected", "runner reconnected; stale attempt requeued"); err != nil {
 		return err
 	}
@@ -197,10 +205,20 @@ func (s *Store) RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, v
 			return err
 		}
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,capabilities,connected,active_slots,last_seen_at) VALUES($1,$2,$3,$4,$5,$6,true,$7,now()) ON CONFLICT(id) DO UPDATE SET name=$2,os=$3,app_version=$4,slot_limit=$5,capabilities=$6,connected=true,active_slots=$7,last_seen_at=now()`, id, name, os, version, slots, capabilities, active); err != nil {
+	storedSlots := slots
+	if slots < 0 || slots > 10 {
+		storedSlots = 2
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO phase3.runners(id,name,os,app_version,slot_limit,state,capabilities,connected,active_slots,last_seen_at) VALUES($1,$2,$3,$4,$5,'ready',$6,true,$7,now()) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN $8::boolean OR phase3.runners.name='' THEN $2 ELSE phase3.runners.name END,os=$3,app_version=$4,slot_limit=CASE WHEN phase3.runners.slot_limit BETWEEN 0 AND 10 THEN phase3.runners.slot_limit ELSE $5 END,capabilities=$6,connected=true,active_slots=$7,last_seen_at=now()`, id, name, os, version, storedSlots, capabilities, active, nameChanged); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Store) RunnerName(ctx context.Context, id uuid.UUID) (string, error) {
+	var name string
+	err := s.DB.QueryRow(ctx, `SELECT name FROM phase3.runners WHERE id=$1`, id).Scan(&name)
+	return name, err
 }
 
 func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
@@ -219,10 +237,7 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	if hasCapability(capabilities, "resume_jobs") {
-		// The admin keeps its workers, claims and active map across a socket
-		// drop and reconnects within seconds reporting the same attempt IDs.
-		// Do not fail/requeue attempts with max_attempts=1 on a mere TCP drop;
-		// keep slots owned by the runner until lease expiry or hello resume.
+
 		_, err = tx.Exec(ctx, `UPDATE phase3.runners SET connected=false,last_seen_at=now() WHERE id=$1`, id)
 		if err != nil {
 			return
@@ -243,10 +258,6 @@ func (s *Store) RunnerDisconnected(ctx context.Context, id uuid.UUID) {
 	_ = tx.Commit(ctx)
 }
 
-// requeueActiveJobs releases every active attempt of one runner (or of all
-// runners when runnerID is nil). The attempt that was in flight stays counted,
-// so a runner that keeps dropping connections exhausts max_attempts instead of
-// looping forever on attempt 1.
 func requeueActiveJobs(ctx context.Context, tx pgx.Tx, runnerID *uuid.UUID, keepAttemptIDs []uuid.UUID, errorCode, errorMessage string) error {
 	query := `SELECT id,active_attempt_id,cancel_requested,roblox_account_id,attempt_number,max_attempts FROM phase3.jobs WHERE state IN ('assigned','running')`
 	args := []any{}
@@ -336,7 +347,7 @@ func (s *Store) QueuePaused(ctx context.Context) (bool, error) {
 	var paused bool
 	err := s.DB.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id`).Scan(&paused)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return true, nil
 	}
 	return paused, err
 }
@@ -364,15 +375,39 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	var slots, slotLimit int
 	var connected bool
 	var capabilities []string
-	err = tx.QueryRow(ctx, `SELECT active_slots,slot_limit,connected,capabilities FROM phase3.runners WHERE id=$1 FOR UPDATE`, runnerID).Scan(&slots, &slotLimit, &connected, &capabilities)
+	var proxyCursor int
+	var runnerState string
+	err = tx.QueryRow(ctx, `SELECT active_slots,slot_limit,connected,capabilities,proxy_cursor,state FROM phase3.runners WHERE id=$1 FOR UPDATE`, runnerID).Scan(&slots, &slotLimit, &connected, &capabilities, &proxyCursor, &runnerState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return store.Assignment{}, ErrNoJob
 	}
 	if err != nil {
 		return store.Assignment{}, err
 	}
-	if !connected || slots >= slotLimit {
+	if runnerState == "maintenance" || !connected || slots >= slotLimit {
 		return store.Assignment{}, ErrNoJob
+	}
+	var proxy string
+	nextCursor := proxyCursor + 1
+	err = tx.QueryRow(ctx, `SELECT proxy FROM phase3.runner_proxies WHERE runner_id=$1 ORDER BY line_no OFFSET $2 LIMIT 1`, runnerID, proxyCursor).Scan(&proxy)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return store.Assignment{}, err
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		proxy = ""
+		var proxyCount int
+		err = tx.QueryRow(ctx, `SELECT count(*) FROM phase3.runner_proxies WHERE runner_id=$1`, runnerID).Scan(&proxyCount)
+		if err != nil {
+			return store.Assignment{}, err
+		}
+		if proxyCount > 0 {
+			if err := tx.QueryRow(ctx, `SELECT proxy FROM phase3.runner_proxies WHERE runner_id=$1 ORDER BY line_no LIMIT 1`, runnerID).Scan(&proxy); err != nil {
+				return store.Assignment{}, err
+			}
+			nextCursor = 1
+		} else {
+			nextCursor = 0
+		}
 	}
 	finishAccCapable := false
 	for _, capability := range capabilities {
@@ -384,8 +419,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	var jobID uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id=$1 AND ($2::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID, finishAccCapable).Scan(&jobID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Fill each runner up to its own slot_limit; a less-loaded or stale
-		// connected runner must not hold back runners that are asking for work.
+
 		err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id IS NULL AND ($1::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, finishAccCapable).Scan(&jobID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -394,7 +428,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	if err != nil {
 		return store.Assignment{}, err
 	}
-	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=active_slots+1 WHERE id=$1 AND connected AND active_slots<slot_limit`, runnerID)
+	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET active_slots=active_slots+1,proxy_cursor=$2 WHERE id=$1 AND connected AND active_slots<slot_limit`, runnerID, nextCursor)
 	if err != nil {
 		return store.Assignment{}, err
 	}
@@ -418,6 +452,7 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	finishAcc, _ := job.Payload["finish_acc"].(bool)
 	return store.Assignment{Job: job.Job, AttemptID: attempt, Payload: map[string]any{
 		"roblox_account": map[string]any{"username": username, "password": password, "cookie": cookie},
+		"proxy":          proxy,
 		"finish_acc":     finishAcc,
 	}}, nil
 }
@@ -487,7 +522,6 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	return nil
 }
 
-// successUpdates extracts the account fields a successful result may replace.
 func successUpdates(result map[string]any) map[string]any {
 	updates := map[string]any{}
 	for _, field := range []string{"username", "password", "roblox_cookie"} {
@@ -502,8 +536,6 @@ func successUpdates(result map[string]any) map[string]any {
 	return updates
 }
 
-// validateSuccessResult checks a success against the job cookie and merges
-// the result's fields into the copied account.
 func validateSuccessResult(payload []byte, originalHash string, result map[string]any, updates map[string]any) (map[string]any, error) {
 	var account map[string]any
 	if err := json.Unmarshal(payload, &account); err != nil {
@@ -559,13 +591,6 @@ func updateHarvestedAccount(ctx context.Context, tx pgx.Tx, robloxAccountID *uui
 	return nil
 }
 
-// CompleteAttempt finalizes the active attempt of a job. A success must carry
-// the job's cookie and the uid the worker proved it logged in as; a finish_acc
-// job must carry a rotated cookie instead. What a success does not carry keeps
-// the imported username or password. The merged account must have all three
-// fields before a success is accepted. cookie_hash keeps hashing the cookie the
-// job was created with, so a changed cookie can never collide with another
-// job's.
 func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UUID, result map[string]any) error {
 	outcome, _ := result["outcome"].(string)
 	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
@@ -608,8 +633,7 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 			return err
 		}
 	}
-	// A failed attempt returns to the queue while attempts remain; a canceled
-	// one is final, as is a failed attempt with no attempts left.
+
 	next := outcome
 	var finished any = time.Now()
 	if outcome == "failed" && attempts < maxAttempts {
@@ -644,11 +668,6 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	return tx.Commit(ctx)
 }
 
-// CompleteLateResult accepts a result whose lease expired or whose runner was
-// disconnected before the server processed it. A late success is still a real
-// finished account and must not be discarded; a late failure/cancel is
-// acknowledged without changing the already-requeued job. The runner receives
-// an explicit error when the attempt is still owned by a different attempt.
 func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error {
 	outcome, _ := result["outcome"].(string)
 	if outcome != "succeeded" && outcome != "failed" && outcome != "canceled" {
@@ -707,9 +726,6 @@ func (s *Store) CompleteLateResult(ctx context.Context, runnerID, jobID, attempt
 	return tx.Commit(ctx)
 }
 
-// ReapExpired requeues attempts whose lease ran out and finalizes jobs whose
-// cancellation no runner confirmed. An expired attempt stays counted toward
-// max_attempts, matching a dropped runner connection.
 func (s *Store) ReapExpired(ctx context.Context) error {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -771,10 +787,6 @@ func (s *Store) ReapExpired(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
-// ---------------------------------------------------------------- jobs
-
-// parseLine reads username:password:cookie. The username and the password
-// may be empty: an account that has not run Phase 3 has neither yet.
 func parseLine(row string) (map[string]any, error) {
 	row = strings.TrimSpace(row)
 	fields := strings.SplitN(row, ":", 3)
@@ -801,9 +813,6 @@ type ImportResult struct {
 	Errors     []domain.ImportError
 }
 
-// InsertAccounts creates one job per non-empty line, up to limit (0 means no
-// limit). A line whose cookie already has an active job counts as a duplicate;
-// an unreadable one is reported by line.
 func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (ImportResult, error) {
 	result := ImportResult{}
 	if runnerID != nil {
@@ -849,37 +858,23 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 	return result, nil
 }
 
-// CopyConsistent moves up to limit consistent accounts of the main app that
-// have no Phase 3 job yet into Phase 3 jobs (0 means all), optionally pinned
-// to one runner. The source row is archived in the same transaction, so an
-// account can never be copied or run twice; a successful run turns it back
-// into a harvested account. Rows copied by older servers are healed here too.
-func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (int, error) {
-	if runnerID != nil {
-		var exists bool
-		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
-			return 0, err
-		}
-		if !exists {
-			return 0, ErrNotFound
-		}
-	}
-	tx, err := s.DB.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback(ctx)
+func healCopiedAccounts(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r
 		SET username=NULLIF(j.payload->>'username',''),password=NULLIF(j.payload->>'password',''),cookie=j.payload->>'cookie',state='harvested',
 			harvest_text=(j.payload->>'username')||':'||(j.payload->>'password')||':'||(j.payload->>'cookie'),deleted_at=NULL,updated_at=now()
 		FROM phase3.jobs j
 		WHERE j.roblox_account_id=r.id AND j.state='succeeded' AND r.state='persistent' AND r.deleted_at IS NULL
 			AND COALESCE(j.payload->>'username','')<>'' AND COALESCE(j.payload->>'password','')<>'' AND COALESCE(j.payload->>'cookie','')<>''`); err != nil {
-		return 0, err
+		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r SET deleted_at=now(),updated_at=now()
+	_, err := tx.Exec(ctx, `UPDATE roblox_accounts r SET deleted_at=now(),updated_at=now()
 		WHERE r.state='persistent' AND r.deleted_at IS NULL
-			AND EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)`); err != nil {
+			AND EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)`)
+	return err
+}
+
+func copyConsistentTx(ctx context.Context, tx pgx.Tx, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (int, error) {
+	if err := healCopiedAccounts(ctx, tx); err != nil {
 		return 0, err
 	}
 	tag, err := tx.Exec(ctx, `WITH eligible AS (
@@ -902,10 +897,97 @@ func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, runnerID *u
 	if err != nil {
 		return 0, err
 	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (s *Store) CopyConsistent(ctx context.Context, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (int, error) {
+	if runnerID != nil {
+		var exists bool
+		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
+			return 0, err
+		}
+		if !exists {
+			return 0, ErrNotFound
+		}
+	}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	copied, err := copyConsistentTx(ctx, tx, maxAttempts, runnerID, finishAcc, limit)
+	if err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
-	return int(tag.RowsAffected()), nil
+	return copied, nil
+}
+
+func (s *Store) EnsureHarvestedTarget(ctx context.Context) (int, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	var locked bool
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('masterboard-phase3-target', 0))`).Scan(&locked); err != nil {
+		return 0, err
+	}
+	if !locked {
+		return 0, nil
+	}
+	var target int
+	if err := tx.QueryRow(ctx, `SELECT phase3_target FROM masterboard_settings WHERE id=true FOR SHARE`).Scan(&target); err != nil {
+		return 0, err
+	}
+	if target == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	var paused bool
+	if err := tx.QueryRow(ctx, `SELECT paused FROM phase3.queue_state WHERE id=true FOR SHARE`).Scan(&paused); err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, err
+		}
+		paused = true
+	}
+	if paused {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if err := healCopiedAccounts(ctx, tx); err != nil {
+		return 0, err
+	}
+	var harvested, inflight int
+	if err := tx.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM roblox_accounts WHERE state='harvested'),
+		(SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL)`).Scan(&harvested, &inflight); err != nil {
+		return 0, err
+	}
+	shortfall := target - harvested - inflight
+	if shortfall <= 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if shortfall > MaxImportAccounts {
+		shortfall = MaxImportAccounts
+	}
+	copied, err := copyConsistentTx(ctx, tx, 1, nil, false, shortfall)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return copied, nil
 }
 
 func (s *Store) GetJob(ctx context.Context, id uuid.UUID) (Job, error) {
@@ -972,7 +1054,7 @@ func (s *Store) Summary(ctx context.Context) (map[string]int, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]int{"queued": 0, "assigned": 0, "running": 0, "succeeded": 0, "failed": 0, "canceled": 0}
+	out := map[string]int{"queued": 0, "assigned": 0, "running": 0, "succeeded": 0, "failed": 0, "canceled": 0, "pending_download": 0}
 	for rows.Next() {
 		var state string
 		var count int
@@ -981,7 +1063,16 @@ func (s *Store) Summary(ctx context.Context) (map[string]int, error) {
 		}
 		out[state] = count
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	var pending int
+	if err := s.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state='succeeded' AND downloaded_at IS NULL`).Scan(&pending); err != nil {
+		return nil, err
+	}
+	out["pending_download"] = pending
+	return out, nil
 }
 
 type CancelTarget = store.CancelTarget
@@ -1004,9 +1095,7 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
 	if state == "queued" {
-		// A job that never ran returns its copied account to consistent. One
-		// that already consumed an attempt stays deleted; canceling must not
-		// put an attempted account back into consistent storage.
+
 		if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
 			return CancelTarget{}, err
 		}
@@ -1021,9 +1110,7 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 		}
 		return CancelTarget{}, tx.Commit(ctx)
 	}
-	// An active attempt is canceled only after the runner confirms (or the
-	// reaper times it out): the slot stays held until then, and the job stays
-	// retryable.
+
 	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET cancel_requested=true,error_code='cancel_requested',error_message='cancellation requested' WHERE id=$1`, id); err != nil {
 		return CancelTarget{}, err
 	}
@@ -1035,7 +1122,6 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	return target, tx.Commit(ctx)
 }
 
-// Retry gives a failed or canceled job one more attempt.
 func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {
 	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,cancel_requested=false,result=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1 AND state IN ('failed','canceled')`, id)
 	if err != nil {
@@ -1081,34 +1167,172 @@ func text(account map[string]any, key string) string {
 	return value
 }
 
-// ExportLines returns the succeeded accounts as username:password:cookie
-// lines, the format the main app imports.
-func (s *Store) ExportLines(ctx context.Context) (string, error) {
-	rows, err := s.DB.Query(ctx, `SELECT payload FROM phase3.jobs WHERE state='succeeded' ORDER BY created_at,id`)
+func (s *Store) DownloadLines(ctx context.Context) (string, error) {
+	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id,payload,roblox_account_id FROM phase3.jobs WHERE state='succeeded' AND downloaded_at IS NULL ORDER BY created_at,id FOR UPDATE`)
+	if err != nil {
+		return "", err
+	}
 	var lines []string
+	var jobIDs []uuid.UUID
+	var accountIDs []uuid.UUID
 	for rows.Next() {
+		var jobID uuid.UUID
 		var payload []byte
-		if err := rows.Scan(&payload); err != nil {
+		var accountID *uuid.UUID
+		if err := rows.Scan(&jobID, &payload, &accountID); err != nil {
+			rows.Close()
 			return "", err
 		}
 		var account map[string]any
 		if err := json.Unmarshal(payload, &account); err != nil {
+			rows.Close()
 			return "", err
 		}
 		lines = append(lines, text(account, "username")+":"+text(account, "password")+":"+text(account, "cookie"))
+		jobIDs = append(jobIDs, jobID)
+		if accountID != nil {
+			accountIDs = append(accountIDs, *accountID)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", err
+	}
+	rows.Close()
+	if len(jobIDs) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET downloaded_at=now() WHERE id=ANY($1::uuid[])`, jobIDs); err != nil {
+			return "", err
+		}
+	}
+	if len(accountIDs) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=ANY($1::uuid[]) AND state='harvested'`, accountIDs); err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
 	}
 	if len(lines) > 0 {
 		lines = append(lines, "")
 	}
-	return strings.Join(lines, "\n"), rows.Err()
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Store) UpdateRunner(ctx context.Context, id uuid.UUID, name, state string, workers int) (domain.Runner, error) {
+	return s.UpdateRunnerConfig(ctx, id, name, state, workers, nil, false)
+}
+
+func (s *Store) UpdateRunnerConfig(ctx context.Context, id uuid.UUID, name, state string, workers int, proxies []string, updateProxies bool) (domain.Runner, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return domain.Runner{}, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE phase3.runners SET name=$2,state=$3,slot_limit=$4 WHERE id=$1`, id, name, state, workers)
+	if err != nil {
+		return domain.Runner{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.Runner{}, ErrNotFound
+	}
+	if updateProxies {
+		if err := replaceRunnerProxiesTx(ctx, tx, id, proxies); err != nil {
+			return domain.Runner{}, err
+		}
+	}
+	var r domain.Runner
+	err = tx.QueryRow(ctx, `SELECT id,name,os,state,connected,capabilities,slot_limit,slot_limit,active_slots,app_version,cpu_percent,memory_percent,last_seen_at,(SELECT count(*) FROM phase3.runner_proxies WHERE runner_id=phase3.runners.id),created_at FROM phase3.runners WHERE id=$1`, id).Scan(&r.ID, &r.Name, &r.OS, &r.State, &r.Connected, &r.Capabilities, &r.SlotLimit, &r.Workers, &r.ActiveSlots, &r.AppVersion, &r.CPUPercent, &r.MemoryPercent, &r.LastSeenAt, &r.ProxyCount, &r.CreatedAt)
+	if err != nil {
+		return domain.Runner{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Runner{}, err
+	}
+	return r, nil
+}
+
+func (s *Store) RunnerProxies(ctx context.Context, id uuid.UUID) (string, error) {
+	var exists bool
+	err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, id).Scan(&exists)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", ErrNotFound
+	}
+	rows, err := s.DB.Query(ctx, `SELECT proxy FROM phase3.runner_proxies WHERE runner_id=$1 ORDER BY line_no`, id)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	lines := []string{}
+	for rows.Next() {
+		var proxy string
+		if err := rows.Scan(&proxy); err != nil {
+			return "", err
+		}
+		lines = append(lines, proxy)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if len(lines) == 0 {
+		return "", nil
+	}
+	return strings.Join(lines, "\n") + "\n", nil
+}
+
+func replaceRunnerProxiesTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, proxies []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM phase3.runner_proxies WHERE runner_id=$1`, id); err != nil {
+		return err
+	}
+	batch := &pgx.Batch{}
+	for i, proxy := range proxies {
+		batch.Queue(`INSERT INTO phase3.runner_proxies(runner_id,line_no,proxy) VALUES($1,$2,$3)`, id, i+1, proxy)
+	}
+	if len(proxies) > 0 {
+		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE phase3.runners SET proxy_cursor=0 WHERE id=$1`, id)
+	return err
+}
+
+func (s *Store) UpdateRunnerProxies(ctx context.Context, id uuid.UUID, proxies []string) (domain.Runner, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return domain.Runner{}, err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, id).Scan(&exists); err != nil {
+		return domain.Runner{}, err
+	}
+	if !exists {
+		return domain.Runner{}, ErrNotFound
+	}
+	if err := replaceRunnerProxiesTx(ctx, tx, id, proxies); err != nil {
+		return domain.Runner{}, err
+	}
+	var r domain.Runner
+	err = tx.QueryRow(ctx, `SELECT id,name,os,state,connected,capabilities,slot_limit,slot_limit,active_slots,app_version,cpu_percent,memory_percent,last_seen_at,(SELECT count(*) FROM phase3.runner_proxies WHERE runner_id=phase3.runners.id),created_at FROM phase3.runners WHERE id=$1`, id).Scan(&r.ID, &r.Name, &r.OS, &r.State, &r.Connected, &r.Capabilities, &r.SlotLimit, &r.Workers, &r.ActiveSlots, &r.AppVersion, &r.CPUPercent, &r.MemoryPercent, &r.LastSeenAt, &r.ProxyCount, &r.CreatedAt)
+	if err != nil {
+		return domain.Runner{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.Runner{}, err
+	}
+	return r, nil
 }
 
 func (s *Store) ListRunners(ctx context.Context) ([]domain.Runner, error) {
-	rows, err := s.DB.Query(ctx, `SELECT id,name,os,connected,capabilities,slot_limit,active_slots,app_version,cpu_percent,memory_percent,last_seen_at,created_at FROM phase3.runners ORDER BY name,id`)
+	rows, err := s.DB.Query(ctx, `SELECT id,name,os,state,connected,capabilities,slot_limit,slot_limit,active_slots,app_version,cpu_percent,memory_percent,last_seen_at,(SELECT count(*) FROM phase3.runner_proxies WHERE runner_id=phase3.runners.id),created_at FROM phase3.runners ORDER BY name,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1116,7 +1340,7 @@ func (s *Store) ListRunners(ctx context.Context) ([]domain.Runner, error) {
 	out := []domain.Runner{}
 	for rows.Next() {
 		var r domain.Runner
-		if err := rows.Scan(&r.ID, &r.Name, &r.OS, &r.Connected, &r.Capabilities, &r.SlotLimit, &r.ActiveSlots, &r.AppVersion, &r.CPUPercent, &r.MemoryPercent, &r.LastSeenAt, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.OS, &r.State, &r.Connected, &r.Capabilities, &r.SlotLimit, &r.Workers, &r.ActiveSlots, &r.AppVersion, &r.CPUPercent, &r.MemoryPercent, &r.LastSeenAt, &r.ProxyCount, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

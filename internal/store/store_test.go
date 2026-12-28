@@ -527,7 +527,7 @@ func TestBatchJobsPickAccountsAndProxies(t *testing.T) {
 	if seen[expected[2]] {
 		t.Fatalf("batch skipped an older account: %#v", jobs)
 	}
-	// The remaining account should be offered even if the request asked for more.
+
 	jobs, err = st.CreateJobs(ctx, domain.Job{Type: "phase1_phase2_harvest"}, 5)
 	if err != nil {
 		t.Fatal(err)
@@ -697,7 +697,6 @@ func TestCombinedJobsPersistConsistentAndHarvested(t *testing.T) {
 	}
 	consistentRoblox := rows[0]
 
-	// A Phase 3 batch only takes consistent accounts, then upgrades them.
 	otherRoblox, err := st.CreateRoblox(ctx, domain.RobloxAccount{Username: strPtr("other-name"), Cookie: "other-cookie", State: "persistent"})
 	if err != nil {
 		t.Fatal(err)
@@ -724,13 +723,12 @@ func TestCombinedJobsPersistConsistentAndHarvested(t *testing.T) {
 	if err != nil || stillConsistent.State != "persistent" {
 		t.Fatalf("phase3 batch touched the wrong account: %#v %v", stillConsistent, err)
 	}
-	// Remove the second queued Phase 3 job so the full job is next.
+
 	remaining, err := st.DB.Exec(ctx, `UPDATE jobs SET state='canceled',finished_at=now() WHERE state='queued' AND type='phase3_harvest'`)
 	if err != nil || remaining.RowsAffected() != 1 {
 		t.Fatalf("could not drop the extra phase3 job: %v %v", remaining, err)
 	}
 
-	// The full job marks the new account harvested with both job references.
 	full := googleAccount(t, st, "full@example.test")
 	fullJobs, err := st.CreateJobs(ctx, domain.Job{Type: "phase1_phase2_phase3_harvest"}, 1)
 	if err != nil || len(fullJobs) != 1 || fullJobs[0].GoogleAccountID == nil || *fullJobs[0].GoogleAccountID != full.ID {
@@ -781,8 +779,6 @@ func TestAutomaticJobsBalanceAcrossRunners(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A greedy first runner must be held back once it leads, so the second
-	// runner gets an equal share of automatic work.
 	leased := map[uuid.UUID]int{}
 	for i := 0; i < 4; i++ {
 		if _, err := st.Lease(ctx, firstRunner); err == nil {

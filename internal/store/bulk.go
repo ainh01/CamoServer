@@ -6,9 +6,6 @@ import (
 	"camoucat.local/server/internal/domain"
 )
 
-// UpsertGoogleBatch applies rows keyed by email. New emails are created as
-// available; an existing active email keeps its state and only its password and
-// login URL change. Rows must already be unique by normalized email.
 func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAccount) (int64, error) {
 	if len(items) == 0 {
 		return 0, nil
@@ -35,9 +32,6 @@ func (s *Store) UpsertGoogleBatch(ctx context.Context, items []domain.GoogleAcco
 	return tag.RowsAffected(), nil
 }
 
-// UpsertProxyBatch applies rows keyed by scheme, host, port and username. The
-// password is the only edited field; enabled state stays as stored. Rows must
-// already be unique by that key.
 func (s *Store) UpsertProxyBatch(ctx context.Context, items []domain.Proxy) (int64, error) {
 	if len(items) == 0 {
 		return 0, nil
@@ -100,9 +94,6 @@ func (s *Store) UpsertProxyBatch(ctx context.Context, items []domain.Proxy) (int
 	return applied, nil
 }
 
-// UpsertRobloxBatch applies rows keyed by lowercased username. Existing rows
-// keep their persistent/harvested state; new rows use newState. Rows must
-// already be unique by username.
 func (s *Store) UpsertRobloxBatch(ctx context.Context, items []domain.RobloxAccount, newState string) (int64, error) {
 	if len(items) == 0 {
 		return 0, nil
@@ -162,7 +153,6 @@ func (s *Store) UpsertRobloxBatch(ctx context.Context, items []domain.RobloxAcco
 	return applied, nil
 }
 
-// EachGoogle streams active accounts in the same order as the recent list.
 func (s *Store) EachGoogle(ctx context.Context, fn func(domain.GoogleAccount) error) error {
 	rows, err := s.DB.Query(ctx, `SELECT `+googleColumns+` FROM google_accounts WHERE deleted_at IS NULL ORDER BY created_at DESC,id DESC`)
 	if err != nil {
@@ -181,7 +171,6 @@ func (s *Store) EachGoogle(ctx context.Context, fn func(domain.GoogleAccount) er
 	return rows.Err()
 }
 
-// EachProxy streams active proxies in the same order as the recent list.
 func (s *Store) EachProxy(ctx context.Context, fn func(domain.Proxy) error) error {
 	rows, err := s.DB.Query(ctx, `SELECT `+proxyColumns+` FROM proxies WHERE deleted_at IS NULL ORDER BY created_at DESC,id DESC`)
 	if err != nil {
@@ -234,20 +223,14 @@ func (s *Store) eachRoblox(ctx context.Context, state string, archived bool, fn 
 	return rows.Err()
 }
 
-// EachRoblox streams active Roblox accounts with a username, the only rows the
-// natural-key editor can address. An empty state streams both states.
 func (s *Store) EachRoblox(ctx context.Context, state string, fn func(domain.RobloxAccount) error) error {
 	return s.eachRoblox(ctx, state, false, fn)
 }
 
-// EachRobloxArchived streams the rows that were downloaded and archived.
 func (s *Store) EachRobloxArchived(ctx context.Context, state string, fn func(domain.RobloxAccount) error) error {
 	return s.eachRoblox(ctx, state, true, fn)
 }
 
-// TakeRoblox streams active rows and archives exactly the rows it streamed
-// after the callback has accepted every one of them. A failed stream leaves the
-// accounts active.
 func (s *Store) TakeRoblox(ctx context.Context, state string, fn func(domain.RobloxAccount) error) (int, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {

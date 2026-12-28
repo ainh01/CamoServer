@@ -12,7 +12,6 @@ CREATE TABLE runners (
     last_seen_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now()
 );
-
 CREATE TABLE proxies (
     id uuid PRIMARY KEY,
     scheme text NOT NULL CHECK (scheme IN ('http', 'socks5')),
@@ -26,7 +25,6 @@ CREATE TABLE proxies (
     deleted_at timestamptz
 );
 CREATE INDEX proxies_rotation_idx ON proxies (id) INCLUDE (scheme, host, port, username, password) WHERE enabled AND deleted_at IS NULL;
-
 CREATE TABLE google_accounts (
     id uuid PRIMARY KEY,
     email text NOT NULL,
@@ -42,7 +40,6 @@ CREATE TABLE google_accounts (
     deleted_at timestamptz,
     UNIQUE (normalized_email)
 );
-
 CREATE TABLE browser_sessions (
     id uuid PRIMARY KEY,
     runner_id uuid NOT NULL REFERENCES runners(id),
@@ -54,7 +51,6 @@ CREATE TABLE browser_sessions (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE google_accounts ADD CONSTRAINT google_session_fk FOREIGN KEY (current_session_id) REFERENCES browser_sessions(id);
-
 CREATE TABLE jobs (
     id uuid PRIMARY KEY,
     type text NOT NULL CHECK (type IN ('phase1','phase2','phase3_harvest','phase2_phase3_harvest')),
@@ -78,7 +74,6 @@ CREATE TABLE jobs (
     finished_at timestamptz
 );
 CREATE INDEX jobs_queue_idx ON jobs (created_at, id) WHERE state = 'queued';
-
 CREATE TABLE roblox_accounts (
     id uuid PRIMARY KEY,
     username text,
@@ -94,7 +89,6 @@ CREATE TABLE roblox_accounts (
 );
 ALTER TABLE jobs ADD CONSTRAINT jobs_roblox_fk FOREIGN KEY (roblox_account_id) REFERENCES roblox_accounts(id);
 CREATE UNIQUE INDEX roblox_phase3_unique ON roblox_accounts (phase3_job_id) WHERE phase3_job_id IS NOT NULL;
-
 CREATE TABLE job_attempts (
     id uuid PRIMARY KEY,
     job_id uuid NOT NULL REFERENCES jobs(id),
@@ -106,7 +100,6 @@ CREATE TABLE job_attempts (
     finished_at timestamptz,
     UNIQUE (job_id, number)
 );
-
 CREATE TABLE job_events (
     id bigserial PRIMARY KEY,
     job_id uuid NOT NULL REFERENCES jobs(id),
@@ -119,13 +112,11 @@ CREATE TABLE job_events (
 );
 CREATE INDEX job_events_job_idx ON job_events(job_id, id);
 CREATE UNIQUE INDEX roblox_google_unique ON roblox_accounts(google_account_id) WHERE google_account_id IS NOT NULL;
-
 CREATE TABLE proxy_rotation_state (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     cursor bigint NOT NULL DEFAULT 0
 );
 INSERT INTO proxy_rotation_state (singleton) VALUES (true);
-
 CREATE TABLE artifacts (
     id uuid PRIMARY KEY,
     job_id uuid NOT NULL REFERENCES jobs(id),

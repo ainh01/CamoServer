@@ -2,15 +2,13 @@ package httpapi
 
 import (
 	"net/http"
+	"strings"
 
 	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/runnerhub"
 	"github.com/google/uuid"
 )
 
-// Phase3Routes is the API and WebSocket of Runner Phase 3. They share the
-// server with the main app and nothing else: their own store, their own
-// runner hub, so a Phase 3 runner can never receive a main-app message.
 func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	a := &phase3API{store: s, websocket: runnerhub.NewService(s, hub)}
 	mux := http.NewServeMux()
@@ -20,6 +18,9 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("POST /api/v3/queue/pause", a.pauseQueue)
 	mux.HandleFunc("POST /api/v3/queue/resume", a.resumeQueue)
 	mux.HandleFunc("GET /api/v3/runners", a.listRunners)
+	mux.HandleFunc("PUT /api/v3/runners/{id}", a.updateRunner)
+	mux.HandleFunc("GET /api/v3/runners/{id}/proxies", a.runnerProxies)
+	mux.HandleFunc("PUT /api/v3/runners/{id}/proxies", a.updateRunnerProxies)
 	mux.HandleFunc("GET /api/v3/jobs", a.listJobs)
 	mux.HandleFunc("GET /api/v3/jobs/export", a.exportJobs)
 	mux.HandleFunc("POST /api/v3/jobs", a.createJobs)
@@ -112,6 +113,101 @@ func (a *phase3API) listRunners(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items})
 }
 
+func (a *phase3API) runnerProxies(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	text, err := a.store.RunnerProxies(r.Context(), id)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"text": text})
+}
+
+type phase3RunnerProxiesInput struct {
+	Text *string `json:"text"`
+}
+
+func (a *phase3API) updateRunnerProxies(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in phase3RunnerProxiesInput
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Text == nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "text is required")
+		return
+	}
+	proxies, err := phase3.ParseRunnerProxies(*in.Text)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", err.Error())
+		return
+	}
+	runner, err := a.store.UpdateRunnerProxies(r.Context(), id, proxies)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, runner)
+}
+
+type phase3RunnerInput struct {
+	Name    *string `json:"name"`
+	State   *string `json:"state"`
+	Workers *int    `json:"workers"`
+	Proxies *string `json:"proxies"`
+}
+
+func (a *phase3API) updateRunner(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in phase3RunnerInput
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Name == nil || in.State == nil || in.Workers == nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "name, state and workers are required")
+		return
+	}
+	name := strings.TrimSpace(*in.Name)
+	if name == "" || len(name) > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "name must be 1-200 characters")
+		return
+	}
+	state := strings.TrimSpace(*in.State)
+	if state != "ready" && state != "maintenance" {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "state must be ready or maintenance")
+		return
+	}
+	if *in.Workers < 0 || *in.Workers > 10 {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "workers must be between 0 and 10")
+		return
+	}
+	var proxies []string
+	var err error
+	updateProxies := in.Proxies != nil
+	if updateProxies {
+		proxies, err = phase3.ParseRunnerProxies(*in.Proxies)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_runner", err.Error())
+			return
+		}
+	}
+	runner, err := a.store.UpdateRunnerConfig(r.Context(), id, name, state, *in.Workers, proxies, updateProxies)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, 200, runner)
+}
+
 func (a *phase3API) listJobs(w http.ResponseWriter, r *http.Request) {
 	limit, offset := paging(r)
 	state, query := r.URL.Query().Get("state"), r.URL.Query().Get("q")
@@ -131,7 +227,6 @@ func (a *phase3API) listJobs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total})
 }
 
-// publicPhase3Job hides the secrets of the account, as the main app does.
 func publicPhase3Job(job phase3.Job) phase3.Job {
 	job.Payload, job.Result = nil, nil
 	return job
@@ -199,7 +294,7 @@ func (a *phase3API) cleanDoneJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *phase3API) exportJobs(w http.ResponseWriter, r *http.Request) {
-	lines, err := a.store.ExportLines(r.Context())
+	lines, err := a.store.DownloadLines(r.Context())
 	if err != nil {
 		storeError(w, err)
 		return

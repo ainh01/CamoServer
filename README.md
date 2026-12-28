@@ -151,6 +151,10 @@ everyday workflow without using the API directly:
   register themselves with their number of worker sessions. The server knows
   nothing about IP addresses; each machine rotates its own VPN. See
   [`docs/phase3.md`](docs/phase3.md).
+- **Master Board** shows Mailedu balance, Google available, Phase 2 consistent
+  and total Phase 3 harvested counts, the Phase 3 queue toggle, runner lists and
+  the three automation thresholds. The server evaluates these thresholds every
+  15 seconds; setting a threshold to 0 disables that rule.
 - **Import** remains an add-only JSON path for smaller imports; Roblox import
   can mark rows as harvested or consistent.
 - **Download** links to the Runner and Bypass cookie apps and their guides. Each
@@ -177,6 +181,45 @@ With Python Playwright and its Chromium browser installed, run
 `python tests/test_dashboard.py` from the repository root to check navigation,
 refresh feedback and theme contrast against mocked responses. No database is
 required.
+
+### Master Board automation
+
+The server evaluates the three Master Board thresholds every 15 seconds, each
+rule in its own transaction with a shared advisory lock, so repeated ticks or
+concurrent server requests cannot duplicate work:
+
+- `auto_buy_below` — when available Google accounts (`google_accounts` with
+  `state='available'` and `deleted_at IS NULL`) are below the threshold, the
+  server buys the shortfall from Mailedu using the existing server key and
+  product `2341` (`126 VND` each). The purchase quantity is capped at
+  `floor(Mailedu balance / unit price)`, so it never buys more than the current
+  balance allows. `0` disables this rule.
+- `auto_reg_below` — when consistent Phase 2 accounts (`roblox_accounts` with
+  `state='persistent'` and `deleted_at IS NULL`) are below the threshold, the
+  server creates `phase1_phase2_harvest` jobs for the shortfall, subtracting
+  queued, assigned and running jobs that will produce consistent accounts. `0`
+  disables this rule.
+- `phase3_target` — when total Phase 3 succeeded accounts
+  (`roblox_accounts.state='harvested'`, including downloaded/archived rows) are
+  below the threshold, the server copies consistent accounts to Phase 3 jobs for
+  the shortfall with `max_attempts=1`, subtracting queued, assigned and running
+  copied Phase 3 jobs. Failed and canceled jobs are never retried or requeued
+  automatically, and downloaded rows still count toward the target. `0`
+  disables this rule.
+
+When `phase3.queue_state.paused` is true, none of the three rules acts: no
+Google purchase, no Phase 2 job and no Phase 3 job is created. The paused gate
+is checked inside each rule's transaction, and no rule ever resumes the queue;
+only an explicit **Resume** changes it.
+
+**Download** in Runner Phase 3 marks the exported jobs downloaded and archives
+their harvested rows, so they leave the pending bin, but archived harvested
+rows still count toward `phase3_target`. Saving a Phase 3 runner editor sends
+one `PUT /api/v3/runners/{id}` request carrying name, state, workers and
+optional `proxies`; validation or database failure rolls the whole edit back.
+The saved name is authoritative: a reconnect keeps it unless `runner.hello`
+explicitly sends `name_changed: true`, and `runner.welcome` returns the
+resulting stored name.
 
 ## API
 
@@ -234,7 +277,7 @@ Roblox accounts:
 |---|---|---|
 | `POST` | `/api/v1/roblox-accounts` | Create a persistent or harvested account |
 | `GET` | `/api/v1/roblox-accounts` | List accounts; optional `state=persistent` or `state=harvested` (cookies and passwords redacted) |
-| `GET` | `/api/v1/roblox-accounts/summary` | Active total, consistent, harvested and available counts; available means consistent accounts without an active Phase 3 + harvest job |
+| `GET` | `/api/v1/roblox-accounts/summary` | Active total, consistent, harvested and available counts; `harvested_total` counts all harvested rows including archived/downloaded rows; available means consistent accounts without an active Phase 3 + harvest job |
 | `GET` | `/api/v1/roblox-accounts/{id}` | Get one account |
 | `PATCH` | `/api/v1/roblox-accounts/{id}` | Update username, password or cookie; changing `state` is rejected |
 | `DELETE` | `/api/v1/roblox-accounts/{id}` | Archive the account |
@@ -499,7 +542,7 @@ Runner-to-server messages:
 
 | Type | Payload | Effect |
 |---|---|---|
-| `runner.hello` | `name`, `os`, `app_version`, `slot_limit`, `capabilities` | Registers or updates the runner; server replies `runner.welcome` |
+| `runner.hello` | `name`, `os`, `app_version`, `slot_limit`, `capabilities`, optional `name_changed` | Registers or updates the runner; the saved name is kept unless `name_changed` is true; server replies `runner.welcome` with the stored `name` |
 | `runner.ready` | none | Requests work; server replies `job.assign` or `runner.idle` |
 | `runner.heartbeat` | `cpu_percent`, `memory_percent` | Updates runner usage and extends the active lease; replies `runner.heartbeat_ack` |
 | `job.ack` | none | Moves an assigned attempt to `running` |

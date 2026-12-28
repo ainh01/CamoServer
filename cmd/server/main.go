@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"camoucat.local/server/internal/httpapi"
+	"camoucat.local/server/internal/masterboardautomation"
 	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/runnerhub"
 	"camoucat.local/server/internal/store"
@@ -89,6 +90,8 @@ func main() {
 			}
 		}
 	}()
+	automation := masterboardautomation.New(st, phase3Store)
+	go automation.Run(ctx)
 	<-ctx.Done()
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

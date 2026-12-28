@@ -7,9 +7,6 @@ import (
 	"strings"
 )
 
-// webFiles holds the small control-panel UI. It is plain HTML/CSS/JS with no
-// build step so the server binary stays self-contained.
-//
 //go:embed web
 var webFiles embed.FS
 

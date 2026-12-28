@@ -21,8 +21,6 @@ func Open(ctx context.Context) (*Store, error) {
 	return OpenDSN(ctx, "postgres://camoucat:camoucat@db:5432/camoucat?sslmode=disable")
 }
 
-// OpenDSN connects to dsn, retries until PostgreSQL is reachable, and applies
-// the embedded migrations. Tests and non-Compose deployments can supply dsn.
 func OpenDSN(ctx context.Context, dsn string) (*Store, error) {
 	config, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -55,7 +53,7 @@ func OpenDSN(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	// No WebSocket survives a process restart, so a stored connected flag is stale.
+
 	if err := s.ResetConnections(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -80,9 +78,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		// The lock serializes servers starting at once. Checking and applying
-		// under the same lock makes a concurrent starter see the migration
-		// committed by the server that acquired the lock first.
+
 		if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, entry.Name()); err == nil {
 			var applied bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name=$1)`, entry.Name()).Scan(&applied); err == nil && applied {
@@ -116,8 +112,6 @@ func (s *Store) ResetConnections(ctx context.Context) error {
 	return err
 }
 
-// RunnerRegistration checks the fields of a runner.hello and returns the name
-// to store. Every runner registry of this server applies the same rules.
 func RunnerRegistration(id uuid.UUID, name, os string, slots int) (string, error) {
 	if name == "" {
 		name = "runner-" + id.String()[:8]

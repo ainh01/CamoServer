@@ -1,5 +1,3 @@
-// The Runner Phase 3 tab. Its own store and API only: every request goes to
-// /api/v3, and nothing here touches the main app's endpoints.
 (() => {
     const p3 = {
         jobs: [],
@@ -306,7 +304,7 @@
 
     async function p3Load() {
         if (p3.busy) {
-            // A filter change during a poll is not dropped; it runs after it.
+
             p3.again = true;
             return;
         }
@@ -453,15 +451,25 @@
     }
 
     async function p3Export() {
+        const button = $("p3-export");
+        if (button.disabled) return;
+        button.disabled = true;
         try {
             const response = await fetch("/api/v3/jobs/export");
-            if (!response.ok) throw new Error(`Export failed (${response.status})`);
+            if (!response.ok) throw new Error(`Download failed (${response.status})`);
             const text = await response.text();
-            saveTextFile("phase3-succeeded.txt", text);
             const lines = text.split("\n").filter((line) => line.trim()).length;
-            toast(`Exported ${lines} account${lines === 1 ? "" : "s"}.`);
+            if (!lines) {
+                toast("No Phase 3 accounts to download.");
+                return;
+            }
+            saveTextFile("phase3-succeeded.txt", text);
+            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and stay counted toward the Phase 3 target.`);
         } catch (error) {
             toast(error.message, true);
+        } finally {
+            button.disabled = false;
+            await p3Load();
         }
     }
 

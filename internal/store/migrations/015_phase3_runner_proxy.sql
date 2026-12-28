@@ -1,0 +1,1 @@
+ALTER TABLE phase3.runners ADD COLUMN IF NOT EXISTS proxy text NOT NULL DEFAULT '';

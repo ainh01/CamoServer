@@ -6,7 +6,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// Hub holds outbound queues for connected runners. It never contains inventory.
 type Hub struct {
 	mu          sync.Mutex
 	connections map[uuid.UUID]chan []byte

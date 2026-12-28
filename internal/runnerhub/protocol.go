@@ -6,7 +6,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// ProtocolVersion is incremented when the runner envelope contract changes.
 const ProtocolVersion = 1
 
 const MaxMessageBytes = 8 << 20
@@ -26,9 +25,8 @@ type runnerHello struct {
 	AppVersion   string   `json:"app_version"`
 	SlotLimit    int      `json:"slot_limit"`
 	Capabilities []string `json:"capabilities"`
-	// ActiveAttemptIDs is sent by runners that keep running their in-flight
-	// jobs across a WebSocket drop. nil = legacy runner (forgets jobs on
-	// reconnect); non-nil = exact set of attempts the runner still holds.
+	NameChanged  bool     `json:"name_changed"`
+
 	ActiveAttemptIDs []string `json:"active_attempt_ids"`
 }
 

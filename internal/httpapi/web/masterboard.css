@@ -1,0 +1,257 @@
+.mb-money-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 24px 26px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+}
+
+.mb-money-main {
+    min-width: 0;
+}
+
+.mb-phase3-toggle {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex: none;
+    margin-left: auto;
+}
+
+.mb-phase3-toggle-label {
+    color: var(--text);
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.mb-phase3-toggle-btn {
+    min-width: 150px;
+    min-height: 58px;
+    padding: 16px 26px;
+    font-size: 15px;
+    letter-spacing: 0.12em;
+    white-space: nowrap;
+}
+
+.mb-phase3-toggle-btn.on {
+    border-color: color-mix(in srgb, var(--green) 55%, transparent);
+    background: var(--green-bg);
+    color: var(--green);
+}
+
+.mb-phase3-toggle-btn.off {
+    border-color: color-mix(in srgb, var(--red) 55%, transparent);
+    background: var(--red-bg);
+    color: var(--red);
+}
+
+.mb-money-label {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+}
+
+.mb-money-value {
+    margin-top: 10px;
+    font: 400 52px/1 var(--display);
+    letter-spacing: -0.02em;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+}
+
+.mb-money-value small {
+    font-size: 18px;
+    color: var(--accent);
+    letter-spacing: 0.08em;
+    margin-left: 8px;
+}
+
+.mb-money-meta {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.6;
+}
+
+.mb-money-meta .mb-user {
+    color: var(--accent);
+}
+
+.mb-money-error {
+    color: var(--red);
+}
+
+.mb-money-actions {
+    margin-top: 16px;
+}
+
+.mb-bin-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-top: 14px;
+}
+
+.mb-stat {
+    align-items: center;
+    text-align: center;
+    cursor: default;
+}
+
+.mb-stat-meta {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.mb-threshold {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin-top: auto;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.mb-threshold input {
+    width: 84px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+}
+
+.mb-threshold input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+.mb-download {
+    margin-top: auto;
+}
+
+.mb-runners {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+}
+
+.mb-runner-card {
+    min-width: 0;
+}
+
+.mb-runner-list {
+    display: flex;
+    flex-direction: column;
+}
+
+.mb-runner-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+}
+
+.mb-runner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+}
+
+.mb-runner-row + .mb-runner-row {
+    border-top: 1px solid var(--line);
+}
+
+.mb-runner-name {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mb-runner-empty {
+    padding: 10px 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.mb-runner-dialog {
+    width: min(760px, calc(100vw - 32px));
+    max-height: calc(100vh - 32px);
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--panel);
+    color: var(--text);
+}
+
+.mb-runner-dialog::backdrop {
+    background: rgb(0 0 0 / 70%);
+}
+
+.mb-runner-dialog form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 20px;
+}
+
+.mb-runner-dialog-actions {
+    justify-content: flex-end;
+    margin-top: 2px;
+}
+
+.mb-proxy-textarea {
+    width: 100%;
+    height: 280px;
+    max-height: 45vh;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    resize: vertical;
+    overflow: auto;
+    white-space: pre;
+}
+
+.mb-proxy-count {
+    color: var(--muted);
+    font-weight: 600;
+    letter-spacing: 0;
+    text-transform: none;
+}
+
+@media (max-width: 760px) {
+    .mb-money-card {
+        flex-wrap: wrap;
+    }
+
+    .mb-bin-stats {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .mb-runners {
+        grid-template-columns: 1fr;
+    }
+}

@@ -34,7 +34,7 @@ func (a *API) bulkGoogleText(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
-		// Headers are already sent; close the stream and let the client see the truncation.
+
 		return
 	}
 	_ = out.Flush()

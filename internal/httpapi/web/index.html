@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230c0e0c'/%3E%3Cpath d='M4 13V4l5 4h6l5-4v9a8 8 0 0 1-16 0ZM9 13v1m6-1v1' stroke='%23e3b341' stroke-width='1.8' fill='none' stroke-linejoin='round' stroke-linecap='round'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/app.css">
     <link rel="stylesheet" href="/phase3.css">
+    <link rel="stylesheet" href="/masterboard.css">
 </head>
 <body>
 <header class="topbar">
@@ -29,6 +30,7 @@
 </header>
 
 <nav class="tabs" id="tabs" aria-label="Sections">
+    <button class="tab" type="button" data-page="masterboard">Master Board</button>
     <button class="tab active" type="button" data-page="overview">Overview</button>
     <button class="tab" type="button" data-page="jobs">Jobs</button>
     <button class="tab" type="button" data-page="loops">Looping</button>
@@ -536,7 +538,7 @@
             </div>
             <div class="page-actions">
                 <button class="btn secondary" type="button" id="p3-pause">Pause queue</button>
-                <button class="btn secondary" type="button" id="p3-export">Export succeeded</button>
+                <button class="btn primary" type="button" id="p3-export" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin này nhưng vẫn được tính vào tổng đã harvest và mục tiêu.">Download</button>
             </div>
         </div>
         <div class="stats p3-stats" id="p3-stats"></div>
@@ -626,10 +628,113 @@
             </div>
         </div>
     </section>
+    <section class="page" id="page-masterboard" hidden>
+        <div class="page-head">
+            <div>
+                <h1>Master Board</h1>
+            </div>
+        </div>
+        <div class="mb-money-card">
+            <div class="mb-money-main">
+                <div class="mb-money-label">Số dư Mailedu</div>
+                <div class="mb-money-value" id="mb-money-value">—</div>
+                <div class="mb-money-meta" id="mb-money-meta">Loading…</div>
+            </div>
+            <div class="mb-phase3-toggle" title="Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động: mua Google, tạo job Phase 2 và tạo job Phase 3. Server không tự bật lại; chỉ thao tác Resume mới bật.">
+                <span class="mb-phase3-toggle-label">Tạo acc Phase 3</span>
+                <button class="btn secondary mb-phase3-toggle-btn" type="button" id="mb-phase3-toggle" disabled aria-pressed="false" title="Tạm dừng sẽ chặn toàn bộ tự động: mua Google, tạo job Phase 2 và tạo job Phase 3. Server không tự bật lại; chỉ thao tác Resume mới bật.">—</button>
+            </div>
+        </div>
+        <div class="stats mb-bin-stats">
+            <div class="stat mb-stat">
+                <span class="stat-label">Google khả dụng</span>
+                <span class="stat-value" id="mb-google-bin">—</span>
+                <span class="mb-stat-meta" id="mb-google-meta">Lưu trữ: —</span>
+                <label class="mb-threshold">
+                    <span>Tự mua khi khả dụng dưới:</span>
+                    <input id="mb-auto-buy" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự mua khi khả dụng dưới" title="Khi số Google khả dụng (state=available, chưa lưu trữ) thấp hơn ngưỡng này, server tự mua thêm đúng phần thiếu bằng số dư Mailedu, không mua quá số dư. Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
+                </label>
+            </div>
+            <div class="stat mb-stat">
+                <span class="stat-label">Phase 2 consistent</span>
+                <span class="stat-value" id="mb-phase2-bin">—</span>
+                <span class="mb-stat-meta" id="mb-phase2-meta">Lưu trữ: —</span>
+                <label class="mb-threshold">
+                    <span>Tự reg khi consistent dưới:</span>
+                    <input id="mb-auto-reg" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự reg khi consistent dưới" title="Khi số tài khoản Phase 2 consistent (state=persistent, chưa lưu trữ) thấp hơn ngưỡng này, server tự tạo job Phase 1+2+harvest đúng phần thiếu (trừ job đang chờ/chạy sẽ tạo ra consistent). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
+                </label>
+            </div>
+            <div class="stat mb-stat">
+                <span class="stat-label">Phase 3 đã harvest (tổng)</span>
+                <span class="stat-value" id="mb-phase3-bin">—</span>
+                <span class="mb-stat-meta" id="mb-phase3-meta">Chưa tải: — · Lỗi/Hủy: —</span>
+                <button class="btn primary small mb-download" type="button" id="mb-phase3-download" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin này nhưng vẫn được tính vào tổng đã harvest và mục tiêu.">Download</button>
+                <label class="mb-threshold">
+                    <span>Mục tiêu Phase 3 tổng:</span>
+                    <input id="mb-phase3-target" type="number" min="0" step="1" value="100" inputmode="numeric" aria-label="Mục tiêu Phase 3 tổng" title="Khi tổng số tài khoản Phase 3 đã harvest (state=harvested, kể cả đã tải xuống) thấp hơn mục tiêu này, server tự copy tài khoản consistent thành job Phase 3 cho đúng phần thiếu (trừ job Phase 3 đang chờ/chạy, max_attempts=1). Không tạo job khi queue đang Pause. 0 = tắt.">
+                </label>
+            </div>
+        </div>
+        <dialog class="mb-runner-dialog" id="mb-runner-dialog" aria-labelledby="mb-runner-dialog-title">
+            <form method="dialog" id="mb-runner-form">
+                <h2 id="mb-runner-dialog-title">Edit runner Phase 3</h2>
+                <label class="field">
+                    <span>Tên</span>
+                    <input id="mb-runner-name" type="text" maxlength="200" required>
+                </label>
+                <label class="field">
+                    <span>Trạng thái</span>
+                    <select id="mb-runner-state" aria-label="Trạng thái runner">
+                        <option value="ready">Sẵn sàng</option>
+                        <option value="maintenance">Bảo trì</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>Số lượng worker</span>
+                    <select id="mb-runner-workers" aria-label="Số lượng worker">
+                        <option value="0">0</option>
+                        <option value="1">1</option>
+                        <option value="2" selected>2</option>
+                        <option value="3">3</option>
+                        <option value="4">4</option>
+                        <option value="5">5</option>
+                        <option value="6">6</option>
+                        <option value="7">7</option>
+                        <option value="8">8</option>
+                        <option value="9">9</option>
+                        <option value="10">10</option>
+                    </select>
+                </label>
+                <label class="field">
+                    <span>Proxy <span class="mb-proxy-count" id="mb-runner-proxy-count"></span></span>
+                    <textarea id="mb-runner-proxy" class="mb-proxy-textarea" rows="10" spellcheck="false" placeholder="Mỗi proxy một dòng, tối đa 100000 dòng"></textarea>
+                </label>
+                <div class="form-actions mb-runner-dialog-actions">
+                    <button class="btn secondary" type="button" id="mb-runner-cancel">Cancel</button>
+                    <button class="btn primary" type="submit" id="mb-runner-save">Save</button>
+                </div>
+            </form>
+        </dialog>
+        <div class="mb-runners">
+            <section class="card mb-runner-card">
+                <div class="card-head">
+                    <h2>Runner Phase 2</h2>
+                </div>
+                <div class="mb-runner-list" id="mb-runners-phase2"></div>
+            </section>
+            <section class="card mb-runner-card">
+                <div class="card-head">
+                    <h2>Runner Phase 3</h2>
+                </div>
+                <div class="mb-runner-list" id="mb-runners-phase3"></div>
+            </section>
+        </div>
+    </section>
 </main>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <script src="/app.js"></script>
 <script src="/phase3.js"></script>
+<script src="/masterboard.js"></script>
 </body>
 </html>

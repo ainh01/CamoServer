@@ -1,6 +1,3 @@
-// Small dependency-free control panel for the Camoucat server API.
-// Values from the server are written with textContent, never as HTML.
-
 const POLL_MS = 5000;
 
 const state = {
@@ -180,8 +177,6 @@ function runnerName(id) {
     return found ? found.name : shortId(id);
 }
 
-// ---------------------------------------------------------------- loading
-
 function googlePagePath(cursor) {
     const params = new URLSearchParams();
     params.set("limit", String(state.googlePage.limit));
@@ -268,8 +263,6 @@ function renderAll() {
     if (state.detailJobId) renderDetail();
 }
 
-// ---------------------------------------------------------------- overview
-
 function renderStats() {
     const roblox = state.roblox.filter((r) => !r.deleted_at);
     const proxies = state.proxies.filter((p) => !p.deleted_at);
@@ -333,8 +326,6 @@ function jobAccountName(job) {
     return "—";
 }
 
-// ---------------------------------------------------------------- jobs
-
 function renderJobs() {
     const body = $("jobs-body");
     body.replaceChildren();
@@ -374,8 +365,6 @@ function renderJobs() {
         );
     }
 }
-
-// ---------------------------------------------------------------- looping
 
 function renderLoops() {
     const body = $("loops-body");
@@ -663,8 +652,6 @@ async function cancelJob(id) {
     }
 }
 
-// ---------------------------------------------------------------- runners
-
 function renderRunners() {
     const body = $("runners-body");
     body.replaceChildren();
@@ -691,8 +678,6 @@ function renderRunners() {
         );
     }
 }
-
-// ---------------------------------------------------------------- download
 
 const DOWNLOAD_ROWS = [
     { slot: "runner", name: "Runner", downloadLabel: "Download Runner", docsLabel: "Hướng dẫn chạy runner" },
@@ -806,8 +791,6 @@ function renderDownloads() {
     }
 }
 
-// ---------------------------------------------------------------- google
-
 function renderGoogle() {
     const body = $("google-body");
     const page = state.googlePage;
@@ -898,8 +881,6 @@ async function toggleGoogle(account) {
     }
 }
 
-// ---------------------------------------------------------------- proxies
-
 function renderProxies() {
     const body = $("proxies-body");
     body.replaceChildren();
@@ -950,8 +931,6 @@ async function toggleProxy(proxy) {
         toast(error.message, true);
     }
 }
-
-// ---------------------------------------------------------------- roblox
 
 function bindRobloxExport() {
     const stateSelect = $("roblox-export-state");
@@ -1101,8 +1080,6 @@ async function archiveItem(collection, id, currentlyArchived) {
     }
 }
 
-// ---------------------------------------------------------------- imports
-
 async function bindImport(formId, endpoint, textId, msgId, errorsId, extraBody) {
     const form = $(formId);
     form.addEventListener("submit", async (event) => {
@@ -1219,8 +1196,6 @@ async function bindBulk(cfg) {
         }
     });
 }
-
-// ---------------------------------------------------------------- navigation
 
 function setPage(page, push = true) {
     if (!$(`page-${page}`)) page = "overview";

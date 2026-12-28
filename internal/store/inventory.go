@@ -114,14 +114,10 @@ func (s *Store) ArchiveProxy(ctx context.Context, id uuid.UUID, restore bool) er
 	return archive(ctx, s.DB, "proxies", id, restore)
 }
 
-// EmptyProxies archives every active proxy so a new batch can be imported
-// without the old rotating endpoints still being picked.
 func (s *Store) EmptyProxies(ctx context.Context) (int64, error) {
 	return s.emptyActive(ctx, "proxies")
 }
 
-// EmptyGoogle archives every active Google account so a new batch can be
-// imported without the old accounts being picked by new jobs.
 func (s *Store) EmptyGoogle(ctx context.Context) (int64, error) {
 	return s.emptyActive(ctx, "google_accounts")
 }
@@ -163,14 +159,17 @@ type GoogleSummary struct {
 	Total       int64 `json:"total"`
 	Available   int64 `json:"available"`
 	Phase1Ready int64 `json:"phase1_ready"`
+	Archived    int64 `json:"archived"`
 }
 
 func (s *Store) GoogleSummary(ctx context.Context) (GoogleSummary, error) {
 	var summary GoogleSummary
-	err := s.DB.QueryRow(ctx, `SELECT count(*),
-		count(*) FILTER (WHERE state='available'),
-		count(*) FILTER (WHERE state='phase1_ready')
-		FROM google_accounts WHERE deleted_at IS NULL`).Scan(&summary.Total, &summary.Available, &summary.Phase1Ready)
+	err := s.DB.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE deleted_at IS NULL),
+		count(*) FILTER (WHERE deleted_at IS NULL AND state='available'),
+		count(*) FILTER (WHERE deleted_at IS NULL AND state='phase1_ready'),
+		count(*) FILTER (WHERE deleted_at IS NOT NULL)
+		FROM google_accounts`).Scan(&summary.Total, &summary.Available, &summary.Phase1Ready, &summary.Archived)
 	return summary, err
 }
 
@@ -239,24 +238,29 @@ func (s *Store) GetRoblox(ctx context.Context, id uuid.UUID) (domain.RobloxAccou
 }
 
 type RobloxSummary struct {
-	Total      int64 `json:"total"`
-	Persistent int64 `json:"persistent"`
-	Harvested  int64 `json:"harvested"`
-	Available  int64 `json:"available"`
+	Total          int64 `json:"total"`
+	Persistent     int64 `json:"persistent"`
+	Harvested      int64 `json:"harvested"`
+	HarvestedTotal int64 `json:"harvested_total"`
+	Available      int64 `json:"available"`
+	Archived       int64 `json:"archived"`
+	Phase2Bin      int64 `json:"phase2_bin"`
 }
 
-// Available counts consistent accounts that can start a Phase 3 + harvest job
-// now, matching the selection in CreateJobs.
 func (s *Store) RobloxSummary(ctx context.Context) (RobloxSummary, error) {
 	var summary RobloxSummary
-	err := s.DB.QueryRow(ctx, `SELECT count(*),
-		count(*) FILTER (WHERE r.state='persistent'),
+	err := s.DB.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE r.deleted_at IS NULL),
+		count(*) FILTER (WHERE r.deleted_at IS NULL AND r.state='persistent'),
+		count(*) FILTER (WHERE r.deleted_at IS NULL AND r.state='harvested'),
 		count(*) FILTER (WHERE r.state='harvested'),
-		count(*) FILTER (WHERE r.state='persistent' AND NOT EXISTS (
+		count(*) FILTER (WHERE r.deleted_at IS NULL AND r.state='persistent' AND NOT EXISTS (
 			SELECT 1 FROM jobs j WHERE j.roblox_account_id=r.id
-			AND j.type='phase3_harvest' AND j.state IN ('queued','assigned','running')))
-		FROM roblox_accounts r WHERE r.deleted_at IS NULL`).Scan(
-		&summary.Total, &summary.Persistent, &summary.Harvested, &summary.Available,
+			AND j.type='phase3_harvest' AND j.state IN ('queued','assigned','running'))),
+		count(*) FILTER (WHERE r.deleted_at IS NOT NULL),
+		count(*) FILTER (WHERE r.state='persistent' AND r.deleted_at IS NOT NULL)
+		FROM roblox_accounts r`).Scan(
+		&summary.Total, &summary.Persistent, &summary.Harvested, &summary.HarvestedTotal, &summary.Available, &summary.Archived, &summary.Phase2Bin,
 	)
 	return summary, err
 }

@@ -80,9 +80,31 @@ One more button in the tab bar, one page, one script file. The page has:
 - **Runners:** one row per machine: name, connected, active jobs of slots,
   CPU and RAM, last seen. **New runner** is not needed: a machine registers
   itself with its name and its number of worker sessions, as the main runners
-  do.
-- **Export succeeded:** writes the `username:password:cookie` lines of the
-  succeeded jobs to `phase3-succeeded.txt`, the format of `accounts.txt`.
+  do. Edit saves name, state, workers and optional proxies in one
+  `PUT /api/v3/runners/{id}` transaction. The stored name is authoritative: a
+  reconnect keeps it unless `runner.hello` sends `name_changed: true`, and
+  `runner.welcome` returns the stored name so the machine adopts the edit.
+- **Download:** writes the `username:password:cookie` lines of the
+  succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
+  the format of `accounts.txt`, and moves their copied accounts to the
+  archive in the same transaction. A downloaded job is never returned again.
+  Downloaded accounts leave the pending bin but still count toward the total
+  harvested target (`GET /api/v1/roblox-accounts/summary` field
+  `harvested_total`); `GET /api/v3/summary` reports `pending_download` for
+  succeeded jobs not yet exported.
+- **Master Board automation:** the server evaluates `auto_buy_below` (available
+  Google accounts, `state='available'` and not archived, below threshold → buy
+  the shortfall from Mailedu capped at `floor(balance / 126 VND)`), `auto_reg_below`
+  (persistent Phase 2 accounts, `state='persistent'` and not archived, below
+  threshold → create `phase1_phase2_harvest` jobs for the shortfall minus active
+  jobs that will produce consistent accounts) and `phase3_target` (total
+  harvested accounts, `state='harvested'` including downloaded/archived rows,
+  below target → copy consistent accounts to Phase 3 jobs for the shortfall
+  minus active copied jobs, with `max_attempts=1`; failed jobs are not retried
+  automatically). A threshold of `0` disables that rule. While
+  `phase3.queue_state.paused` is true none of the three rules acts, and no rule
+  ever resumes the queue; only an explicit Resume changes it. Each rule runs in
+  one transaction under an advisory lock, so repeated ticks create no duplicates.
 
 ## 4. Data
 
@@ -97,7 +119,7 @@ CREATE TABLE phase3.runners (
     name text NOT NULL,
     os text NOT NULL DEFAULT '',
     connected boolean NOT NULL DEFAULT false,
-    slot_limit integer NOT NULL DEFAULT 1 CHECK (slot_limit BETWEEN 1 AND 1000),
+    slot_limit integer NOT NULL DEFAULT 1 CHECK (slot_limit BETWEEN 0 AND 10),
     active_slots integer NOT NULL DEFAULT 0 CHECK (active_slots >= 0),
     app_version text NOT NULL DEFAULT '',
     capabilities jsonb NOT NULL DEFAULT '[]',
@@ -153,7 +175,7 @@ CREATE INDEX phase3_job_events_job_idx ON phase3.job_events(job_id, id);
 
 CREATE TABLE phase3.queue_state (
     id boolean PRIMARY KEY DEFAULT true CHECK (id),
-    paused boolean NOT NULL DEFAULT false,
+    paused boolean NOT NULL DEFAULT true,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ```
@@ -189,7 +211,7 @@ differences are the address and the tables behind them.
 
 | Machine sends | Server answers |
 |---|---|
-| `runner.hello` | `runner.welcome` |
+| `runner.hello` | `runner.welcome` (returns the stored `name`) |
 | `runner.ready` | `job.assign` with the job and its cookie in the payload, or `runner.idle` |
 | `runner.heartbeat`, with or without an attempt id | `runner.heartbeat_ack` |
 | `job.ack` | none |
@@ -214,6 +236,11 @@ job is acknowledged without changing it. A result for an active-canceled job
 is acknowledged and the job stays `canceled`; a queued-canceled job was
 deleted, so its late result returns `attempt_not_active`.
 
+`runner.hello` keeps the saved runner name unless its optional `name_changed`
+flag is true; the machine sets it only after a local rename. This lets the
+Master Board rename a runner without a reconnect overwriting it, while the
+welcome payload lets the reconnecting machine adopt the saved name.
+
 The main app's WebSocket service is written against an interface of the store
 operations it needs; the Phase 3 store implements the same interface over the
 `phase3` tables. The connection loop exists once.
@@ -235,8 +262,11 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/v3/summary` | Counts per state |
+| `GET /api/v3/summary` | Counts per state plus `pending_download` (succeeded jobs not yet exported) |
 | `GET /api/v3/runners` | List runners |
+| `PUT /api/v3/runners/{id}` | Body `{name, state, workers, proxies?}`; one atomic edit, optional `proxies` replaces the runner's proxy list |
+| `GET /api/v3/runners/{id}/proxies` | Runner proxy list as text |
+| `PUT /api/v3/runners/{id}/proxies` | Replace the runner proxy list |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
 | `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `limit` caps the non-empty rows processed (0 or omitted means all); returns inserted, duplicates, ignored and rejected lines |
 | `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, and archive the sources; returns the number inserted |
@@ -250,7 +280,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `POST /api/v3/jobs/{id}/cancel` | Cancel; a queued job is deleted and its copied account is restored to consistent only if it never ran, otherwise the account stays deleted; an active job waits for the runner |
 | `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt |
 | `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
-| `GET /api/v3/jobs/export` | The succeeded jobs as `username:password:cookie` lines |
+| `GET /api/v3/jobs/export` | Download the not-yet-downloaded succeeded jobs as `username:password:cookie` lines and archive their copied accounts |
 
 The queue pause gate is server-side and does not cancel or interrupt attempts already leased; it only stops new `job.assign` envelopes until resumed.
 
@@ -267,7 +297,9 @@ The queue pause gate is server-side and does not cancel or interrupt attempts al
 - `internal/httpapi/web/phase3.js`, `phase3.css`: the tab. The main
   `index.html` gains one tab button, one section and one script tag.
 - `cmd/server/main.go`: mounts the Phase 3 routes and endpoint; the lease
-  sweep runs every thirty seconds beside the existing ones.
+  sweep runs every thirty seconds beside the existing ones. It also starts
+  `internal/masterboardautomation`, which evaluates the Master Board
+  thresholds every fifteen seconds.
 
 ## 8. Not in this design
 

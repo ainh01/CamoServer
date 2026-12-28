@@ -26,6 +26,9 @@ func New(s *store.Store, hub *runnerhub.Hub, ws *runnerhub.Service) http.Handler
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", a.ready)
+	mux.HandleFunc("GET /api/v1/masterboard/money", a.masterboard("money"))
+	mux.HandleFunc("GET /api/v1/masterboard/settings", a.masterboardSettings)
+	mux.HandleFunc("PUT /api/v1/masterboard/settings", a.updateMasterboardSettings)
 	mux.Handle("GET /ws/runner", ws)
 	mux.Handle("GET /api/v1/ws/runner", ws)
 	mux.HandleFunc("GET /api/v1/runners", a.listRunners)
@@ -102,8 +105,6 @@ func paging(r *http.Request) (int, int) {
 }
 func archived(r *http.Request) bool { return r.URL.Query().Get("include_archived") == "true" }
 
-// textLines splits an import body into rows, ignoring trailing blank lines so
-// a final newline does not count against the row limit.
 func textLines(text string, max int) ([]string, bool) {
 	lines := strings.Split(text, "\n")
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {

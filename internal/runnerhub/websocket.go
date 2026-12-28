@@ -19,9 +19,6 @@ type Service struct {
 	Upgrader websocket.Upgrader
 }
 
-// Store is what the connection loop needs from a runner registry. The main
-// app and Runner Phase 3 each implement it over their own tables, so the
-// protocol exists once.
 type Store interface {
 	RunnerHello(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string) error
 	Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment, error)
@@ -32,14 +29,18 @@ type Store interface {
 	RunnerDisconnected(ctx context.Context, id uuid.UUID)
 }
 
-// ResumeHelloStore is the optional phase3 extension of RunnerHello that also
-// receives the attempts the runner still holds after a socket drop.
 type ResumeHelloStore interface {
 	RunnerHelloResume(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string) error
 }
 
-// LateResultStore is the optional phase3 behaviour for a result whose active
-// attempt is already gone (lease expired, runner reconnect, cancel race).
+type ResumeHelloNameStore interface {
+	RunnerHelloResumeName(ctx context.Context, id uuid.UUID, name, os, version string, slots int, capabilities []string, activeAttemptIDs []string, nameChanged bool) error
+}
+
+type RunnerNameStore interface {
+	RunnerName(ctx context.Context, id uuid.UUID) (string, error)
+}
+
 type LateResultStore interface {
 	CompleteLateResult(ctx context.Context, runnerID, jobID, attemptID uuid.UUID, result map[string]any) error
 }
@@ -99,8 +100,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if s.Hub.Add(id, out) {
-		// The replaced socket's deferred Remove no longer matches the hub, so
-		// release its slots here instead of waiting for lease expiry.
+
 		s.Store.RunnerDisconnected(context.Background(), id)
 	}
 	defer func() {
@@ -127,7 +127,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			var helloErr error
-			if resume, ok := s.Store.(ResumeHelloStore); ok {
+			if named, ok := s.Store.(ResumeHelloNameStore); ok {
+				helloErr = named.RunnerHelloResumeName(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities, p.ActiveAttemptIDs, p.NameChanged)
+			} else if resume, ok := s.Store.(ResumeHelloStore); ok {
 				helloErr = resume.RunnerHelloResume(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities, p.ActiveAttemptIDs)
 			} else {
 				helloErr = s.Store.RunnerHello(r.Context(), id, p.Name, p.OS, p.AppVersion, p.SlotLimit, p.Capabilities)
@@ -136,7 +138,13 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
 				continue
 			}
-			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.welcome", MessageID: msg.MessageID, Payload: text(map[string]any{"runner_id": id, "status": "connected"})})
+			welcome := map[string]any{"runner_id": id, "status": "connected"}
+			if named, ok := s.Store.(RunnerNameStore); ok {
+				if name, nameErr := named.RunnerName(r.Context(), id); nameErr == nil && name != "" {
+					welcome["name"] = name
+				}
+			}
+			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.welcome", MessageID: msg.MessageID, Payload: text(welcome)})
 		case "runner.ready":
 			assignment, err := s.Store.Lease(r.Context(), id)
 			if errors.Is(err, store.ErrNoJob) {
@@ -187,9 +195,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					_ = s.reply(id, errorMessage(msg.MessageID, err.Error()))
 					continue
 				}
-				// A lease can expire (or a connection can drop) while a finished
-				// account is still on its way back. Phase 3 accepts a matching
-				// late success instead of throwing it away.
+
 				late, ok := s.Store.(LateResultStore)
 				if !ok || msg.JobID == uuid.Nil {
 					_ = s.reply(id, errorMessage(msg.MessageID, "attempt_not_active"))

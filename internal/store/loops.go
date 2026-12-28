@@ -13,9 +13,6 @@ import (
 
 const MaxLoopIntervalMinutes = 7 * 24 * 60
 
-// CreateLoop gives a loop a fixed set of Google accounts. Those accounts stay in
-// the looping state until the loop stops, so the same accounts repeat every
-// cycle and normal batches cannot take them.
 func (s *Store) CreateLoop(ctx context.Context, loop domain.Loop) (domain.Loop, error) {
 	if loop.JobCount < 1 || loop.JobCount > MaxBatchJobs {
 		return loop, fmt.Errorf("job_count must be between 1 and %d", MaxBatchJobs)
@@ -92,8 +89,6 @@ func (s *Store) ListLoops(ctx context.Context) ([]domain.Loop, error) {
 	return out, rows.Err()
 }
 
-// StopLoop stops future cycles and releases the loop's Google accounts. Jobs
-// already created by the loop are left alone.
 func (s *Store) StopLoop(ctx context.Context, id uuid.UUID) error {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -136,9 +131,6 @@ func (s *Store) StopLoop(ctx context.Context, id uuid.UUID) error {
 	return tx.Commit(ctx)
 }
 
-// RunDueLoops creates new jobs for loops whose next cycle is due. A single run
-// creates at most one older cycle; cycles missed during a long outage are
-// skipped instead of being replayed in a burst.
 func (s *Store) RunDueLoops(ctx context.Context, now time.Time) error {
 	rows, err := s.DB.Query(ctx, `SELECT id FROM loops WHERE stopped_at IS NULL AND next_run_at <= $1
 		ORDER BY next_run_at,id LIMIT 100`, now)

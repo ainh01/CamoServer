@@ -1,0 +1,673 @@
+package httpapi_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"camoucat.local/server/internal/mailedu"
+	"camoucat.local/server/internal/masterboardautomation"
+	"camoucat.local/server/internal/runnerhub"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+)
+
+type fakeMaileduState struct {
+	mu           sync.Mutex
+	balance      float64
+	entries      []string
+	profileCalls int
+	buyCalls     int
+	amounts      []int
+}
+
+func newFakeMailedu(t *testing.T, balance float64, entries []string) (*mailedu.Client, *fakeMaileduState) {
+	t.Helper()
+	state := &fakeMaileduState{balance: balance, entries: entries}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/profile":
+			state.profileCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data":   map[string]any{"username": "tester", "money": state.balance},
+			})
+		case "/buy":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse buy form: %v", err)
+				http.Error(w, "bad form", http.StatusBadRequest)
+				return
+			}
+			state.buyCalls++
+			amount, _ := strconv.Atoi(r.FormValue("amount"))
+			state.amounts = append(state.amounts, amount)
+			if r.FormValue("id") != mailedu.ProductID {
+				t.Errorf("unexpected product id %q", r.FormValue("id"))
+			}
+			state.balance -= float64(amount) * mailedu.UnitPriceVND
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": state.entries})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client := &mailedu.Client{
+		HTTP:       server.Client(),
+		ProfileURL: server.URL + "/profile",
+		BuyURL:     server.URL + "/buy",
+		APIKey:     "test-key",
+		Product:    mailedu.ProductID,
+		Price:      mailedu.UnitPriceVND,
+	}
+	return client, state
+}
+
+func (f *fakeMaileduState) snapshot() (profileCalls, buyCalls int, amounts []int, balance float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.profileCalls, f.buyCalls, append([]int(nil), f.amounts...), f.balance
+}
+
+func setMasterboardSettings(t *testing.T, env p3Env, buy, reg, target int) {
+	t.Helper()
+	if _, err := env.main.DB.Exec(context.Background(), `UPDATE masterboard_settings SET auto_buy_below=$1, auto_reg_below=$2, phase3_target=$3, updated_at=now() WHERE id=true`, buy, reg, target); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func insertGoogleAvailable(t *testing.T, env p3Env, email string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := env.main.DB.Exec(context.Background(), `INSERT INTO google_accounts(id,email,password,login_url,state) VALUES($1,$2,'pw','https://accounts.google.com','available')`, id, email); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func insertProxy(t *testing.T, env p3Env) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := env.main.DB.Exec(context.Background(), `INSERT INTO proxies(id,scheme,host,port,enabled) VALUES($1,'http','127.0.0.1',8080,true)`, id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func insertRoblox(t *testing.T, env p3Env, username, cookie, state string, archived bool) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if archived {
+		if _, err := env.main.DB.Exec(context.Background(), `INSERT INTO roblox_accounts(id,username,cookie,state,deleted_at) VALUES($1,$2,$3,$4,now())`, id, username, cookie, state); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	if _, err := env.main.DB.Exec(context.Background(), `INSERT INTO roblox_accounts(id,username,cookie,state) VALUES($1,$2,$3,$4)`, id, username, cookie, state); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestMasterboardAutoBuyShortfallAndSingleFlight(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 3, 0, 0)
+	insertGoogleAvailable(t, env, "existing@example.com")
+	client, fake := newFakeMailedu(t, 5000, []string{
+		"a@example.com|pw-a|https://mail.google.com",
+		"A@Example.com|pw-dup|https://mail.google.com",
+		"b@example.com|pw-b|https://mail.google.com",
+		"c@example.com|pw-c|https://mail.google.com",
+	})
+
+	const callers = 8
+	results := make([]int, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = env.main.AutoBuyGoogle(ctx, client)
+		}(i)
+	}
+	wg.Wait()
+	total := 0
+	for i := 0; i < callers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		total += results[i]
+	}
+	if total != 2 {
+		t.Fatalf("expected shortfall 2 bought once, got %d", total)
+	}
+	profileCalls, buyCalls, amounts, balance := fake.snapshot()
+	if profileCalls != 1 || buyCalls != 1 {
+		t.Fatalf("expected one profile and one buy call, got profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	if len(amounts) != 1 || amounts[0] != 2 {
+		t.Fatalf("expected one buy of amount 2, got %v", amounts)
+	}
+	if balance != 5000-2*mailedu.UnitPriceVND {
+		t.Fatalf("unexpected fake balance %v", balance)
+	}
+
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("repeated tick should do nothing, got n=%d err=%v", n, err)
+	}
+	if profileCalls, buyCalls, _, _ := fake.snapshot(); profileCalls != 1 || buyCalls != 1 {
+		t.Fatalf("repeated tick called Mailedu again: profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	rows, err := env.main.DB.Query(ctx, `SELECT normalized_email FROM google_accounts WHERE state='available' AND deleted_at IS NULL ORDER BY normalized_email`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			t.Fatal(err)
+		}
+		emails = append(emails, email)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(emails, ",") != "a@example.com,b@example.com,existing@example.com" {
+		t.Fatalf("unexpected available accounts %v", emails)
+	}
+}
+
+func TestMasterboardAutoBuyBalanceCap(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 5, 0, 0)
+	client, fake := newFakeMailedu(t, 252, []string{
+		"one@example.com|pw1|https://mail.google.com",
+		"two@example.com|pw2|https://mail.google.com",
+	})
+	n, err := env.main.AutoBuyGoogle(ctx, client)
+	if err != nil || n != 2 {
+		t.Fatalf("expected balance-capped purchase of 2, got n=%d err=%v", n, err)
+	}
+	_, buyCalls, amounts, balance := fake.snapshot()
+	if buyCalls != 1 || len(amounts) != 1 || amounts[0] != 2 || balance != 0 {
+		t.Fatalf("unexpected buy calls=%d amounts=%v balance=%v", buyCalls, amounts, balance)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("empty balance tick should do nothing, got n=%d err=%v", n, err)
+	}
+	profileCalls, buyCalls, _, _ := fake.snapshot()
+	if profileCalls != 2 || buyCalls != 1 {
+		t.Fatalf("empty balance should only refresh profile: profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	var available int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM google_accounts WHERE state='available' AND deleted_at IS NULL`).Scan(&available); err != nil {
+		t.Fatal(err)
+	}
+	if available != 2 {
+		t.Fatalf("expected 2 available accounts, got %d", available)
+	}
+}
+
+func TestMasterboardAutoRegisterShortfallAndSingleFlight(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 0, 3, 0)
+	insertRoblox(t, env, "existing_persistent", "cookie_existing", "persistent", false)
+	for i := 0; i < 4; i++ {
+		insertGoogleAvailable(t, env, fmt.Sprintf("reg%d@example.com", i))
+	}
+	insertProxy(t, env)
+
+	const callers = 8
+	results := make([]int, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = env.main.AutoRegisterPersistent(ctx)
+		}(i)
+	}
+	wg.Wait()
+	total := 0
+	for i := 0; i < callers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		total += results[i]
+	}
+	if total != 2 {
+		t.Fatalf("expected shortfall 2 created once, got %d", total)
+	}
+	var jobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE type='phase1_phase2_harvest' AND state='queued'`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 2 {
+		t.Fatalf("expected 2 queued phase 2 jobs, got %d", jobs)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("repeated tick should do nothing, got n=%d err=%v", n, err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE type='phase1_phase2_harvest'`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 2 {
+		t.Fatalf("repeated tick created duplicates: %d jobs", jobs)
+	}
+	var persistent int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL`).Scan(&persistent); err != nil {
+		t.Fatal(err)
+	}
+	if persistent != 1 {
+		t.Fatalf("expected existing persistent account untouched, got %d", persistent)
+	}
+}
+
+func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 0, 0, 3)
+	oldAccount := insertRoblox(t, env, "olduser", "oldcookie", "harvested", true)
+	if _, err := env.main.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,state,max_attempts,downloaded_at,finished_at) VALUES($1,$2,'{}'::jsonb,$3,'succeeded',1,now(),now())`, uuid.New(), oldAccount, "old-"+uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	consistent := make([]uuid.UUID, 0, 3)
+	for i := 1; i <= 3; i++ {
+		consistent = append(consistent, insertRoblox(t, env, fmt.Sprintf("consistent%d", i), fmt.Sprintf("cookie_%d", i), "persistent", false))
+	}
+
+	copied, err := env.store.EnsureHarvestedTarget(ctx)
+	if err != nil || copied != 2 {
+		t.Fatalf("expected copy of 2 accounts, got copied=%d err=%v", copied, err)
+	}
+	rows, err := env.main.DB.Query(ctx, `SELECT id::text, max_attempts FROM phase3.jobs WHERE state IN ('queued','assigned','running') ORDER BY created_at,id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := map[string]int{}
+	for rows.Next() {
+		var id string
+		var maxAttempts int
+		if err := rows.Scan(&id, &maxAttempts); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		active[id] = maxAttempts
+	}
+	rows.Close()
+	if len(active) != 2 {
+		t.Fatalf("expected 2 active Phase 3 jobs, got %d", len(active))
+	}
+	for id, maxAttempts := range active {
+		if maxAttempts != 1 {
+			t.Fatalf("job %s has max_attempts=%d, want 1", id, maxAttempts)
+		}
+	}
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+		t.Fatalf("repeated tick should do nothing, got copied=%d err=%v", copied, err)
+	}
+
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "target-runner", 1)
+	first := p3Ready(t, conn)
+	job1, account1, _ := p3Work(t, first)
+	job1ID := first.JobID.String()
+	account1ID := job1["roblox_account_id"].(string)
+	cookie1 := account1["cookie"].(string)
+	if reply := p3Result(t, conn, first, map[string]any{"outcome": "succeeded", "username": "harvested_one", "password": "pw_one", "roblox_cookie": cookie1}); reply.Type != "job.ack_result" {
+		t.Fatalf("success not acknowledged: %#v", reply)
+	}
+	if job := p3Job(t, env, job1ID); job["state"] != "succeeded" || job["max_attempts"].(float64) != 1 {
+		t.Fatalf("unexpected completed job: %#v", job)
+	}
+	var state string
+	var deletedAt *time.Time
+	if err := env.main.DB.QueryRow(ctx, `SELECT state, deleted_at FROM roblox_accounts WHERE id=$1`, account1ID).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "harvested" || deletedAt != nil {
+		t.Fatalf("successful account should be harvested before download: state=%s deleted=%v", state, deletedAt)
+	}
+
+	code, exported := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil)
+	if code != http.StatusOK || !strings.Contains(exported, "harvested_one:pw_one:"+cookie1) {
+		t.Fatalf("unexpected export status=%d body=%q", code, exported)
+	}
+	if code, exported := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil); code != http.StatusOK || exported != "" {
+		t.Fatalf("second export should be empty: status=%d body=%q", code, exported)
+	}
+	var downloadedAt *time.Time
+	if err := env.main.DB.QueryRow(ctx, `SELECT downloaded_at FROM phase3.jobs WHERE id=$1`, job1ID).Scan(&downloadedAt); err != nil {
+		t.Fatal(err)
+	}
+	if downloadedAt == nil {
+		t.Fatal("export did not mark the job downloaded")
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT state, deleted_at FROM roblox_accounts WHERE id=$1`, account1ID).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "harvested" || deletedAt == nil {
+		t.Fatalf("download should archive the harvested account: state=%s deleted=%v", state, deletedAt)
+	}
+
+	type robloxSummary struct {
+		Persistent     int `json:"persistent"`
+		Harvested      int `json:"harvested"`
+		HarvestedTotal int `json:"harvested_total"`
+	}
+	readSummary := func() robloxSummary {
+		t.Helper()
+		code, body := p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil)
+		if code != http.StatusOK {
+			t.Fatalf("summary status %d: %s", code, body)
+		}
+		var summary robloxSummary
+		if err := json.Unmarshal([]byte(body), &summary); err != nil {
+			t.Fatal(err)
+		}
+		return summary
+	}
+	if summary := readSummary(); summary.HarvestedTotal != 2 || summary.Harvested != 0 || summary.Persistent != 1 {
+		t.Fatalf("unexpected summary after download: %+v", summary)
+	}
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+		t.Fatalf("downloaded account must keep counting and no replacement should be created, got copied=%d err=%v", copied, err)
+	}
+
+	second := p3Ready(t, conn)
+	job2, _, _ := p3Work(t, second)
+	job2ID := second.JobID.String()
+	account2ID := job2["roblox_account_id"].(string)
+	if reply := p3Result(t, conn, second, map[string]any{"outcome": "failed", "error_code": "boom", "error_message": "registration failed"}); reply.Type != "job.ack_result" {
+		t.Fatalf("failure not acknowledged: %#v", reply)
+	}
+	if job := p3Job(t, env, job2ID); job["state"] != "failed" || job["max_attempts"].(float64) != 1 {
+		t.Fatalf("unexpected failed job: %#v", job)
+	}
+
+	copied, err = env.store.EnsureHarvestedTarget(ctx)
+	if err != nil || copied != 1 {
+		t.Fatalf("expected failure to free its reservation and copy remaining consistent account, got copied=%d err=%v", copied, err)
+	}
+	if job := p3Job(t, env, job2ID); job["state"] != "failed" {
+		t.Fatalf("failed job was retried or requeued: %#v", job)
+	}
+	var activeID string
+	var activeAccount string
+	if err := env.main.DB.QueryRow(ctx, `SELECT id::text, roblox_account_id::text FROM phase3.jobs WHERE state='queued'`).Scan(&activeID, &activeAccount); err != nil {
+		t.Fatal(err)
+	}
+	if activeID == job2ID || activeAccount != consistent[2].String() || activeAccount == account2ID {
+		t.Fatalf("unexpected replacement job active=%s account=%s", activeID, activeAccount)
+	}
+	if summary := readSummary(); summary.HarvestedTotal != 2 || summary.Persistent != 0 {
+		t.Fatalf("unexpected summary after failed attempt and replacement: %+v", summary)
+	}
+}
+
+func TestMasterboardAutomationEngineRespectsPauseAndZero(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	client, fake := newFakeMailedu(t, 10000, []string{
+		"buy1@example.com|pw1|https://mail.google.com",
+		"buy2@example.com|pw2|https://mail.google.com",
+	})
+	setMasterboardSettings(t, env, 2, 2, 2)
+	insertGoogleAvailable(t, env, "seed@example.com")
+	insertRoblox(t, env, "persistent_one", "cookie_persistent_one", "persistent", false)
+	insertProxy(t, env)
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/queue/pause", nil); code != http.StatusOK {
+		t.Fatalf("pause queue status=%d body=%s", code, body)
+	}
+
+	engine := masterboardautomation.New(env.main, env.store)
+	engine.Mailedu = client
+	engine.Logf = func(format string, args ...any) { t.Logf(format, args...) }
+	engine.RunOnce(ctx)
+	profileCalls, buyCalls, _, _ := fake.snapshot()
+	if profileCalls != 0 || buyCalls != 0 {
+		t.Fatalf("paused queue called Mailedu: profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	var mainJobs, phaseJobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 0 || phaseJobs != 0 {
+		t.Fatalf("paused queue created jobs: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+	if paused, err := env.store.QueuePaused(ctx); err != nil || !paused {
+		t.Fatalf("rules changed pause state: paused=%v err=%v", paused, err)
+	}
+
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/queue/resume", nil); code != http.StatusOK {
+		t.Fatalf("resume queue status=%d body=%s", code, body)
+	}
+	setMasterboardSettings(t, env, 0, 0, 0)
+	engine.RunOnce(ctx)
+	profileCalls, buyCalls, _, _ = fake.snapshot()
+	if profileCalls != 0 || buyCalls != 0 {
+		t.Fatalf("zero thresholds called Mailedu: profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 0 || phaseJobs != 0 {
+		t.Fatalf("zero thresholds created jobs: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+
+	setMasterboardSettings(t, env, 2, 2, 2)
+	if _, err := env.store.DB.Exec(ctx, `DELETE FROM phase3.queue_state`); err != nil {
+		t.Fatal(err)
+	}
+	engine.RunOnce(ctx)
+	profileCalls, buyCalls, _, _ = fake.snapshot()
+	if profileCalls != 0 || buyCalls != 0 {
+		t.Fatalf("missing queue_state row called Mailedu: profile=%d buy=%d", profileCalls, buyCalls)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&mainJobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&phaseJobs); err != nil {
+		t.Fatal(err)
+	}
+	if mainJobs != 0 || phaseJobs != 0 {
+		t.Fatalf("missing queue_state row created jobs: main=%d phase3=%d", mainJobs, phaseJobs)
+	}
+	var queueRows int
+	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.queue_state`).Scan(&queueRows); err != nil {
+		t.Fatal(err)
+	}
+	if queueRows != 0 {
+		t.Fatalf("rules recreated queue_state: rows=%d", queueRows)
+	}
+	if paused, err := env.store.QueuePaused(ctx); err != nil || !paused {
+		t.Fatalf("missing queue_state row must fail closed: paused=%v err=%v", paused, err)
+	}
+}
+
+func dialPhase3Hello(t *testing.T, base, path string, id uuid.UUID, payload map[string]any) (*websocket.Conn, map[string]any) {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(base, "http") + path + "?runner_id=" + id.String()
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.hello", MessageID: uuid.NewString(), Payload: p3JSON(payload)})
+	welcome := readEnvelope(t, conn)
+	if welcome.Type != "runner.welcome" {
+		t.Fatalf("expected runner.welcome, got %#v", welcome)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(welcome.Payload, &body); err != nil {
+		t.Fatal(err)
+	}
+	return conn, body
+}
+
+func waitPhase3RunnerDisconnected(t *testing.T, env p3Env, id uuid.UUID) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var connected bool
+		err := env.store.DB.QueryRow(context.Background(), `SELECT connected FROM phase3.runners WHERE id=$1`, id).Scan(&connected)
+		if err == nil && !connected {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("runner %s did not disconnect (err=%v connected=%v)", id, err, connected)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestPhase3RunnerNameAuthority(t *testing.T) {
+	env := newPhase3(t)
+	id := uuid.New()
+	helloName := func(name string, changed bool) map[string]any {
+		return map[string]any{
+			"name":         name,
+			"os":           "windows",
+			"app_version":  "dev",
+			"slot_limit":   2,
+			"capabilities": []string{},
+			"name_changed": changed,
+		}
+	}
+
+	conn, welcome := dialPhase3Hello(t, env.phaseURL, "/api/v3/ws", id, helloName("Local Box", false))
+	if welcome["name"] != "Local Box" {
+		t.Fatalf("initial welcome name = %v", welcome["name"])
+	}
+	conn.Close()
+	waitPhase3RunnerDisconnected(t, env, id)
+
+	code, body := p3Request(t, "PUT", env.phaseURL+"/api/v3/runners/"+id.String(), map[string]any{"name": "Board Rename", "state": "maintenance", "workers": 3})
+	if code != http.StatusOK {
+		t.Fatalf("update runner status=%d body=%s", code, body)
+	}
+	var updated map[string]any
+	if err := json.Unmarshal([]byte(body), &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated["name"] != "Board Rename" || updated["state"] != "maintenance" || updated["workers"].(float64) != 3 {
+		t.Fatalf("unexpected updated runner: %#v", updated)
+	}
+
+	conn, welcome = dialPhase3Hello(t, env.phaseURL, "/api/v3/ws", id, helloName("Local Box", false))
+	if welcome["name"] != "Board Rename" {
+		t.Fatalf("reconnect overwrote saved name: %v", welcome["name"])
+	}
+	conn.Close()
+	waitPhase3RunnerDisconnected(t, env, id)
+	var stored string
+	if err := env.store.DB.QueryRow(context.Background(), `SELECT name FROM phase3.runners WHERE id=$1`, id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "Board Rename" {
+		t.Fatalf("saved name changed on reconnect: %q", stored)
+	}
+
+	conn, welcome = dialPhase3Hello(t, env.phaseURL, "/api/v3/ws", id, helloName("Renamed Locally", true))
+	if welcome["name"] != "Renamed Locally" {
+		t.Fatalf("explicit local rename was not adopted: %v", welcome["name"])
+	}
+	conn.Close()
+	waitPhase3RunnerDisconnected(t, env, id)
+
+	_, welcome = dialPhase3Hello(t, env.phaseURL, "/api/v3/ws", id, helloName("Stale Local", false))
+	if welcome["name"] != "Renamed Locally" {
+		t.Fatalf("saved explicit rename was overwritten: %v", welcome["name"])
+	}
+}
+
+func TestPhase3RunnerConfigAtomicUpdate(t *testing.T) {
+	env := newPhase3(t)
+	conn, id := p3Dial(t, env.phaseURL, "/api/v3/ws", "Initial", 2)
+	defer conn.Close()
+
+	proxies := "http://127.0.0.1:8080\nhttp://127.0.0.1:8081"
+	code, body := p3Request(t, "PUT", env.phaseURL+"/api/v3/runners/"+id.String(), map[string]any{
+		"name":    "Edited",
+		"state":   "maintenance",
+		"workers": 4,
+		"proxies": proxies,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("update runner status=%d body=%s", code, body)
+	}
+	var runner map[string]any
+	if err := json.Unmarshal([]byte(body), &runner); err != nil {
+		t.Fatal(err)
+	}
+	if runner["name"] != "Edited" || runner["state"] != "maintenance" || runner["workers"].(float64) != 4 || runner["slot_limit"].(float64) != 4 || runner["proxy_count"].(float64) != 2 {
+		t.Fatalf("unexpected updated runner: %#v", runner)
+	}
+
+	code, body = p3Request(t, "PUT", env.phaseURL+"/api/v3/runners/"+id.String(), map[string]any{
+		"name":    "Broken Edit",
+		"state":   "ready",
+		"workers": 1,
+		"proxies": "http://127.0.0.1:8080\nnot-a-proxy",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid proxy update should fail with 400, got status=%d body=%s", code, body)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/runners", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list runners status=%d body=%s", code, body)
+	}
+	var listed struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil {
+		t.Fatal(err)
+	}
+	var found map[string]any
+	for _, item := range listed.Items {
+		if item["id"] == id.String() {
+			found = item
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("updated runner not listed")
+	}
+	if found["name"] != "Edited" || found["state"] != "maintenance" || found["workers"].(float64) != 4 || found["slot_limit"].(float64) != 4 || found["proxy_count"].(float64) != 2 {
+		t.Fatalf("failed update partially changed runner: %#v", found)
+	}
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/runners/"+id.String()+"/proxies", nil)
+	if code != http.StatusOK {
+		t.Fatalf("get proxies status=%d body=%s", code, body)
+	}
+	var proxyText struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(body), &proxyText); err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(proxyText.Text) != proxies {
+		t.Fatalf("failed update changed proxies: %q", proxyText.Text)
+	}
+}

@@ -55,9 +55,6 @@ func selectProxy(ctx context.Context, tx pgx.Tx) (uuid.UUID, error) {
 
 const MaxBatchJobs = 100000
 
-// CreateJobs creates count jobs in one transaction. The combined job types and
-// phase3_harvest pick their own accounts from inventory; legacy types take the
-// account named on the job and only accept count 1.
 func (s *Store) CreateJobs(ctx context.Context, job domain.Job, count int) ([]domain.Job, error) {
 	if count < 1 || count > MaxBatchJobs {
 		return nil, fmt.Errorf("count must be between 1 and %d", MaxBatchJobs)
@@ -87,6 +84,18 @@ func (s *Store) createBatchJobs(ctx context.Context, job domain.Job, count int) 
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	created, err := s.createBatchJobsTx(ctx, tx, job, count)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func (s *Store) createBatchJobsTx(ctx context.Context, tx pgx.Tx, job domain.Job, count int) ([]domain.Job, error) {
+	var err error
 	if job.Payload == nil {
 		job.Payload = map[string]any{}
 	}
@@ -152,9 +161,6 @@ func (s *Store) createBatchJobs(ctx context.Context, job domain.Job, count int) 
 			Payload:           job.Payload,
 			CreatedAt:         createdAt,
 		})
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
 	}
 	return created, nil
 }
@@ -292,17 +298,11 @@ func (s *Store) ListJobs(ctx context.Context, limit, offset int) ([]domain.Job, 
 	return out, rows.Err()
 }
 
-// CancelTarget identifies the runner attempt a cancel request must reach.
-// Queued jobs have no target.
 type CancelTarget struct {
 	RunnerID  *uuid.UUID
 	AttemptID *uuid.UUID
 }
 
-// CancelJob finalizes an active job immediately. A running browser may not have
-// received the cancel yet, so any result it later reports is ignored because
-// the attempt is no longer active. This keeps cancellation working when the
-// runner is slow, frozen or disconnected.
 func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -371,12 +371,10 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (Assignment, erro
 		return Assignment{}, ErrNoJob
 	}
 
-	// Prefer work explicitly requested for this runner.
 	var jobID uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT id FROM jobs WHERE state='queued' AND requested_runner_id=$1 ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID).Scan(&jobID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Automatic work is shared evenly: a runner ahead of the least-loaded
-		// connected runner with free capacity waits instead of taking more.
+
 		var leastBusy *int
 		if err := tx.QueryRow(ctx, `SELECT min(active_slots) FROM runners WHERE connected AND active_slots<slot_limit AND id<>$1`, runnerID).Scan(&leastBusy); err != nil {
 			return Assignment{}, err
@@ -499,8 +497,6 @@ func (s *Store) ClearDisconnectedRunners(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
-// CleanDoneJobs deletes succeeded, failed and canceled job history and its
-// logs. Active jobs are untouched.
 func (s *Store) CleanDoneJobs(ctx context.Context) (int64, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -686,8 +682,7 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 				return fmt.Errorf("google account is not reserved for this session")
 			}
 		case "phase1_phase2":
-			// Looping jobs repeat the same accounts and do not harvest a Roblox
-			// cookie or change their account state.
+
 		case "phase2", "phase2_phase3_harvest", "phase1_phase2_harvest", "phase1_phase2_phase3_harvest":
 			cookie, _ = result["roblox_cookie"].(string)
 			if cookie == "" {

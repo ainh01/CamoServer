@@ -25,13 +25,11 @@ import (
 
 type p3Env struct {
 	store    *phase3.Store
+	main     *store.Store
 	mainURL  string
 	phaseURL string
 }
 
-// newPhase3 serves the main app and Runner Phase 3 against one database of
-// its own. The phase3 schema is not part of a test's search_path, so a
-// per-test schema would not isolate these tests from each other.
 func newPhase3(t *testing.T) p3Env {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -66,6 +64,9 @@ func newPhase3(t *testing.T) p3Env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := p3.SetQueuePaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	mainHub, phase3Hub := runnerhub.New(), runnerhub.New()
 	main := httptest.NewServer(httpapi.New(st, mainHub, runnerhub.NewService(st, mainHub)))
 	t.Cleanup(main.Close)
@@ -77,7 +78,7 @@ func newPhase3(t *testing.T) p3Env {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(phase.Close)
-	return p3Env{store: p3, mainURL: main.URL, phaseURL: phase.URL}
+	return p3Env{store: p3, main: st, mainURL: main.URL, phaseURL: phase.URL}
 }
 
 func p3Request(t *testing.T, method, target string, body any) (int, string) {
@@ -117,8 +118,6 @@ func p3JSON(value any) []byte {
 	return data
 }
 
-// p3Cookie builds a Roblox warning cookie whose base64 protobuf carries the
-// uid and uname the server must verify a successful result against.
 func p3Cookie(uid, uname string) string {
 	raw := append([]byte("x uname\x08"+uname+" uid\x07"+uid+" "), bytes.Repeat([]byte("a"), 40)...)
 	return "_|WARNING:" + base64.RawStdEncoding.EncodeToString(raw)
@@ -212,7 +211,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
 	consistentCookie := p3Cookie("111111111", "consistent")
-	// Main-app inventory: one consistent account, one harvested, one archived.
+
 	for _, row := range []struct {
 		username string
 		cookie   string
@@ -286,7 +285,6 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 		t.Fatalf("summary: %d %s", code, body)
 	}
 
-	// The copied account has no username or password yet; the runner fills them in.
 	conn, _ := p3DialCapabilities(t, env.phaseURL, "/api/v3/ws", "phase3-machine", 2, []string{"phase3", "finish_acc"})
 	msg := p3Ready(t, conn)
 	job, account, work := p3Work(t, msg)
@@ -302,9 +300,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if ack := readEnvelope(t, conn); ack.Type != "runner.heartbeat_ack" || ack.AttemptID != msg.AttemptID {
 		t.Fatalf("expected heartbeat ack, got %#v", ack)
 	}
-	// A copied account cannot succeed without the credentials the client was
-	// supposed to create. The attempt stays active so a corrected result can
-	// still be reported.
+
 	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded"}); reply.Type != "error" {
 		t.Fatalf("incomplete success should be rejected, got %#v", reply)
 	}
@@ -336,7 +332,17 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if code != http.StatusOK || body != "new_user:new_pass:rotated_cookie\n" {
 		t.Fatalf("export: %d %q", code, body)
 	}
-	// A duplicate result is acknowledged and changes nothing.
+	if code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil); code != http.StatusOK || body != "" {
+		t.Fatalf("second export should download nothing: %d %q", code, body)
+	}
+	var archived bool
+	if err := env.store.DB.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM roblox_accounts WHERE id=$1`, job["roblox_account_id"]).Scan(&archived); err != nil || !archived {
+		t.Fatalf("downloaded copied account should be archived: archived=%v err=%v", archived, err)
+	}
+	if code, body = p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"harvested":1`) {
+		t.Fatalf("downloaded account should leave harvested summary: %d %s", code, body)
+	}
+
 	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "x"}); ack.Type != "job.ack_result" {
 		t.Fatalf("duplicate result: %#v", ack)
 	}
@@ -347,7 +353,7 @@ func TestPhase3ImportCopyAndExport(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, `"active_slots":0`) || !strings.Contains(body, `"name":"phase3-machine"`) || !strings.Contains(body, `"connected":true`) || !strings.Contains(body, `"slot_limit":2`) {
 		t.Fatalf("runners: %d %s", code, body)
 	}
-	// A finished job no longer blocks its cookie; an active one does.
+
 	if code, body = p3Create(t, env, "user1:pass1:cookie_active", 3); code != http.StatusCreated || !strings.Contains(body, `"inserted":0`) || !strings.Contains(body, `"duplicates":1`) {
 		t.Fatalf("reimport while active: %d %s", code, body)
 	}
@@ -438,8 +444,6 @@ func TestPhase3NormalCursorSuccess(t *testing.T) {
 	msg := p3Ready(t, conn)
 	p3Work(t, msg)
 
-	// A normal job succeeds on cursor passage. It must still use the job
-	// cookie, but does not need verified_uid or a login proof.
 	if reply := p3Result(t, conn, msg, map[string]any{"outcome": "succeeded", "roblox_cookie": p3Cookie("555555555", "bob")}); reply.Type != "error" {
 		t.Fatalf("success with a different cookie was accepted: %#v", reply)
 	}
@@ -523,8 +527,7 @@ func TestPhase3FinishAccImport(t *testing.T) {
 	if code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
 		t.Fatalf("create finish acc job: %d %s", code, body)
 	}
-	// An older runner does not advertise finish_acc and must leave this job
-	// queued instead of silently reporting cursor passage as a success.
+
 	oldConn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "old-machine", 1)
 	if msg := p3Ready(t, oldConn); msg.Type != "runner.idle" {
 		t.Fatalf("old runner received finish acc job: %#v", msg)
@@ -547,6 +550,9 @@ func TestPhase3FinishAccImport(t *testing.T) {
 	if code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil); code != http.StatusOK || body != "flaguser:flagpass:rotated_flag_cookie\n" {
 		t.Fatalf("finish acc export: %d %q", code, body)
 	}
+	if code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil); code != http.StatusOK || body != "" {
+		t.Fatalf("second finish acc export should download nothing: %d %q", code, body)
+	}
 }
 
 func TestPhase3RetryCancelDelete(t *testing.T) {
@@ -565,7 +571,7 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if msg.Type != "job.assign" || msg.JobID.String() != jobID {
 		t.Fatalf("expected assignment, got %#v", msg)
 	}
-	// A failed attempt goes back to the queue while attempts remain.
+
 	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "automation_failed", "error_message": "first failure"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack, got %#v", ack)
 	}
@@ -596,8 +602,6 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 		t.Fatalf("retrying a queued job should conflict: %d", code)
 	}
 
-	// Canceling an assigned job waits for the runner confirmation and keeps
-	// the slot held until that confirmation arrives.
 	msg = p3Ready(t, conn)
 	if msg.Type != "job.assign" {
 		t.Fatalf("third assignment: %#v", msg)
@@ -617,8 +621,7 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if job = p3Job(t, env, jobID); job["state"] != "canceled" {
 		t.Fatalf("canceled job: %#v", job)
 	}
-	// A canceled job can be retried, and a late success for the finished
-	// attempt is acknowledged without changing the canceled state.
+
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/retry", nil); code != http.StatusNoContent {
 		t.Fatalf("retry canceled: %d %s", code, body)
 	}
@@ -628,7 +631,7 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+jobID+"/cancel", nil); code != http.StatusNoContent {
 		t.Fatalf("cancel retried queued: %d %s", code, body)
 	}
-	// Canceling a queued job deletes it and frees its account.
+
 	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+jobID, nil); code != http.StatusNotFound {
 		t.Fatalf("queued cancel should delete the job: %d", code)
 	}
@@ -719,9 +722,9 @@ func TestPhase3AttemptedCancelAndMaxFailuresStayDeleted(t *testing.T) {
 		}
 		return id
 	}
-	// Cancel a job that already ran once and got requeued: the account stays deleted.
+
 	firstAccount := insert("131313131", "attempted_cancel")
-	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1}); code != http.StatusCreated {
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1, "max_attempts": 2}); code != http.StatusCreated {
 		t.Fatalf("copy for attempted cancel: %d %s", code, body)
 	}
 	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-cancel", 1)
@@ -749,7 +752,7 @@ func TestPhase3AttemptedCancelAndMaxFailuresStayDeleted(t *testing.T) {
 	if deletedAt == nil {
 		t.Fatal("canceling an attempted job must not restore the account to consistent")
 	}
-	// Fail the only attempt: the account stays deleted, not consistent.
+
 	secondAccount := insert("141414141", "max_failed")
 	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", map[string]any{"limit": 1, "max_attempts": 1}); code != http.StatusCreated {
 		t.Fatalf("copy for max failure: %d %s", code, body)
@@ -804,7 +807,7 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	if code, body := p3Create(t, env, "u:p:"+cookieA+"\nu:p:"+cookieB+"\nu:p:"+cookieC, 3); code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
 	}
-	// A main-app runner never receives a Phase 3 job, and vice versa.
+
 	mainConn, _ := p3Dial(t, env.mainURL, "/ws/runner", "main-runner", 1)
 	if msg := p3Ready(t, mainConn); msg.Type != "runner.idle" {
 		t.Fatalf("main runner received a Phase 3 job: %#v", msg)
@@ -813,7 +816,7 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	if err != nil || len(runners) != 0 {
 		t.Fatalf("main runner registered in phase3: %v %#v", err, runners)
 	}
-	// A runner fills its own slots even while another connected runner is idle.
+
 	connA, runnerA := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 2)
 	first := p3Ready(t, connA)
 	_, _, firstWork := p3Work(t, first)
@@ -832,8 +835,6 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	third := p3Ready(t, connB)
 	_, _, _ = p3Work(t, third)
 
-	// An expired attempt returns to the queue while attempts remain, and its
-	// late result is acknowledged without effect.
 	expire := func(jobID uuid.UUID) {
 		t.Helper()
 		if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()-interval '1 minute' WHERE id=$1`, jobID); err != nil {
@@ -854,7 +855,7 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	if job = p3Job(t, env, first.JobID.String()); job["state"] != "queued" {
 		t.Fatalf("stale result changed requeued job: %#v", job)
 	}
-	// B finished its job; A has a free slot and takes the requeued job next.
+
 	if ack := p3Result(t, connB, third, map[string]any{"outcome": "succeeded", "roblox_cookie": cookieC, "verified_uid": "333333333"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack, got %#v", ack)
 	}
@@ -868,13 +869,13 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 2 {
 		t.Fatalf("second attempt: %#v", job)
 	}
-	// A second expiry keeps attempt 2 counted while attempts remain.
+
 	expire(first.JobID)
 	job = p3Job(t, env, first.JobID.String())
 	if job["state"] != "queued" || job["attempt_number"].(float64) != 2 {
 		t.Fatalf("second lease expiry should keep attempt 2 counted: %#v", job)
 	}
-	// A late success from the expired attempt is accepted by job id.
+
 	if err := env.store.CompleteLateResult(ctx, runnerA, first.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": cookieA}); err != nil {
 		t.Fatalf("late success: %v", err)
 	}
@@ -882,13 +883,12 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	if job["state"] != "succeeded" {
 		t.Fatalf("late success should finalize the job: %#v", job)
 	}
-	// A's other job is still running: its slot is still held.
+
 	var active int
 	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerA).Scan(&active); err != nil || active != 1 {
 		t.Fatalf("machine-a active_slots=%d err=%v, want 1", active, err)
 	}
 
-	// Server restart marks stored Phase 3 runners disconnected.
 	if _, err := phase3.NewStore(env.store.DB); err != nil {
 		t.Fatal(err)
 	}
@@ -1076,7 +1076,7 @@ func TestPhase3ReplacedConnectionReleasesSlots(t *testing.T) {
 	if msg.Type != "job.assign" {
 		t.Fatalf("assign: %#v", msg)
 	}
-	// A second socket replaces the first before sending hello.
+
 	second := open()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -1144,13 +1144,13 @@ func TestPhase3ResumeJobsKeepsAttemptAcrossDisconnect(t *testing.T) {
 	if job["state"] != "running" && job["state"] != "assigned" {
 		t.Fatalf("resume-capable disconnect must not requeue/fail job: %#v", job)
 	}
-	// Reconnect holding the attempt: same attempt_id must stay active.
+
 	conn2 := open([]string{msg.AttemptID.String()})
 	job = p3Job(t, env, msg.JobID.String())
 	if job["attempt_number"].(float64) != 1 || job["state"] == "failed" || job["state"] == "queued" {
 		t.Fatalf("attempt must stay owned by runner after resume: %#v", job)
 	}
-	// Reconnect holding no attempts: stale attempt is released (max_attempts=1 -> failed).
+
 	conn2.Close()
 	waitDisconnected()
 	conn3 := open([]string{})
