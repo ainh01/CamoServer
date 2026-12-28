@@ -323,15 +323,8 @@ func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (store.Assignment
 	var jobID uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id=$1 AND ($2::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, runnerID, finishAccCapable).Scan(&jobID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Shared evenly, as in the main app: a runner ahead of the least-loaded
-		// connected runner with free capacity waits instead of taking more.
-		var leastBusy *int
-		if err := tx.QueryRow(ctx, `SELECT min(active_slots) FROM phase3.runners WHERE connected AND active_slots<slot_limit AND id<>$1`, runnerID).Scan(&leastBusy); err != nil {
-			return store.Assignment{}, err
-		}
-		if leastBusy != nil && slots > *leastBusy {
-			return store.Assignment{}, ErrNoJob
-		}
+		// Fill each runner up to its own slot_limit; a less-loaded or stale
+		// connected runner must not hold back runners that are asking for work.
 		err = tx.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' AND requested_runner_id IS NULL AND ($1::boolean OR payload->>'finish_acc' IS DISTINCT FROM 'true') ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`, finishAccCapable).Scan(&jobID)
 	}
 	if errors.Is(err, pgx.ErrNoRows) {

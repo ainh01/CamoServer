@@ -31,7 +31,7 @@ neither counts nor gates anything per IP.
 4. The machine reports the result: `succeeded` with the username, password,
    the job's cookie and the uid the worker proved it logged in as, or `failed`
    with a reason. The server rejects a success whose cookie or uid does not
-   match the job; a failed job goes back to the queue for its next attempt, as
+   match the job; a failed job goes back to the queue for its next attempt when max_attempts allows it (default 1, so no retry), as
    in the main app.
 5. After the number of successes set on the machine (25 by default; Roblox
    allows 29 per IP), the machine changes its VPN IP itself and continues.
@@ -119,7 +119,7 @@ CREATE TABLE phase3.jobs (
     cookie_hash text NOT NULL,                 -- sha256 hex of the cookie the job was created with
     result jsonb,
     attempt_number integer NOT NULL DEFAULT 0 CHECK (attempt_number >= 0),
-    max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts BETWEEN 1 AND 100),
+    max_attempts integer NOT NULL DEFAULT 1 CHECK (max_attempts BETWEEN 1 AND 100),
     active_attempt_id uuid,
     lease_expires_at timestamptz,
     cancel_requested boolean NOT NULL DEFAULT false,
@@ -174,7 +174,9 @@ Rules:
   next attempt, and once `max_attempts` is reached the job becomes `failed`.
   The runner's `active_slots` resets, and on server start every stored runner
   is disconnected and active attempts are requeued the same way.
-- When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;
+- `Lease` fills each runner up to its own `slot_limit`; an idle, less-loaded
+  or stale connected runner does not hold back another runner asking for work.
+  When `phase3.queue_state.paused` is true, `Lease` hands out no queued job;
   attempts already leased continue until the runner reports their result.
 - A job copied from the main app is copied once; its `roblox_account_id` is a
   plain uuid value, not a foreign key.

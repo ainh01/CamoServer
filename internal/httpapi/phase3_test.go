@@ -795,7 +795,7 @@ func TestPhase3CleanDoneAndListTotal(t *testing.T) {
 	}
 }
 
-func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
+func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
 	cookieA := p3Cookie("333333331", "worker_a")
@@ -813,20 +813,23 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	if err != nil || len(runners) != 0 {
 		t.Fatalf("main runner registered in phase3: %v %#v", err, runners)
 	}
-	// Shared evenly, as in the main app: with B idle, A is told to wait.
+	// A runner fills its own slots even while another connected runner is idle.
 	connA, runnerA := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-a", 2)
 	first := p3Ready(t, connA)
 	_, _, firstWork := p3Work(t, first)
 	if firstWork["finish_acc"] != false {
 		t.Fatalf("default finish_acc should be false: %#v", firstWork)
 	}
-	connB, runnerB := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
-	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
-		t.Fatalf("runner ahead of an idle one took more work: %#v", msg)
-	}
-	second := p3Ready(t, connB)
+	second := p3Ready(t, connA)
 	_, _, _ = p3Work(t, second)
-	third := p3Ready(t, connA)
+	if second.JobID == first.JobID {
+		t.Fatalf("runner leased the same job twice: %#v", second)
+	}
+	if msg := p3Ready(t, connA); msg.Type != "runner.idle" {
+		t.Fatalf("runner must stop at its slot limit: %#v", msg)
+	}
+	connB, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine-b", 2)
+	third := p3Ready(t, connB)
 	_, _, _ = p3Work(t, third)
 
 	// An expired attempt returns to the queue while attempts remain, and its
@@ -851,16 +854,16 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 	if job = p3Job(t, env, first.JobID.String()); job["state"] != "queued" {
 		t.Fatalf("stale result changed requeued job: %#v", job)
 	}
-	// B finished its job and has less work than A, so B gets the requeued job.
-	if ack := p3Result(t, connB, second, map[string]any{"outcome": "succeeded", "roblox_cookie": cookieB, "verified_uid": "333333332"}); ack.Type != "job.ack_result" {
+	// B finished its job; A has a free slot and takes the requeued job next.
+	if ack := p3Result(t, connB, third, map[string]any{"outcome": "succeeded", "roblox_cookie": cookieC, "verified_uid": "333333333"}); ack.Type != "job.ack_result" {
 		t.Fatalf("expected ack, got %#v", ack)
 	}
-	if job = p3Job(t, env, second.JobID.String()); job["state"] != "succeeded" {
+	if job = p3Job(t, env, third.JobID.String()); job["state"] != "succeeded" {
 		t.Fatalf("verified success: %#v", job)
 	}
-	msg := p3Ready(t, connB)
+	msg := p3Ready(t, connA)
 	if msg.Type != "job.assign" || msg.JobID != first.JobID {
-		t.Fatalf("requeued job should go to the runner with less work: %#v", msg)
+		t.Fatalf("requeued job should go to the runner with a free slot: %#v", msg)
 	}
 	if job = p3Job(t, env, first.JobID.String()); job["attempt_number"].(float64) != 2 {
 		t.Fatalf("second attempt: %#v", job)
@@ -872,14 +875,14 @@ func TestPhase3LeaseExpiryFairnessAndIsolation(t *testing.T) {
 		t.Fatalf("second lease expiry should keep attempt 2 counted: %#v", job)
 	}
 	// A late success from the expired attempt is accepted by job id.
-	if err := env.store.CompleteLateResult(ctx, runnerB, first.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": cookieA}); err != nil {
+	if err := env.store.CompleteLateResult(ctx, runnerA, first.JobID, msg.AttemptID, map[string]any{"outcome": "succeeded", "username": "u", "password": "p", "roblox_cookie": cookieA}); err != nil {
 		t.Fatalf("late success: %v", err)
 	}
 	job = p3Job(t, env, first.JobID.String())
 	if job["state"] != "succeeded" {
 		t.Fatalf("late success should finalize the job: %#v", job)
 	}
-	// A's third job is still running: its slots are still held.
+	// A's other job is still running: its slot is still held.
 	var active int
 	if err := env.store.DB.QueryRow(ctx, `SELECT active_slots FROM phase3.runners WHERE id=$1`, runnerA).Scan(&active); err != nil || active != 1 {
 		t.Fatalf("machine-a active_slots=%d err=%v, want 1", active, err)
