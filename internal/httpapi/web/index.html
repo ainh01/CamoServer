@@ -635,7 +635,7 @@
         <div class="stats mb-bin-stats">
             <div class="stat mb-stat">
                 <span class="stat-label">Google mail</span>
-                <span class="stat-value"><span id="mb-google-bin">—</span> <span class="mb-stat-unit">acc</span></span>
+                <span class="stat-value mb-stat-value"><span id="mb-google-bin">—</span><span class="mb-stat-unit">acc</span></span>
                 <label class="mb-threshold">
                     <span>Tự mua ở ngưỡng:</span>
                     <input id="mb-auto-buy" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự mua ở ngưỡng" title="Khi số Google khả dụng (state=available, chưa lưu trữ) thấp hơn ngưỡng này, server tự mua thêm đúng phần thiếu bằng số dư Mailedu, tối đa floor(số dư / 126 VND). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
@@ -643,7 +643,7 @@
             </div>
             <div class="stat mb-stat">
                 <span class="stat-label">Acc Phase 2</span>
-                <span class="stat-value"><span id="mb-phase2-bin">—</span> <span class="mb-stat-unit">acc</span></span>
+                <span class="stat-value mb-stat-value"><span id="mb-phase2-bin">—</span><span class="mb-stat-unit">acc</span></span>
                 <label class="mb-threshold">
                     <span>Tự reg ở ngưỡng:</span>
                     <input id="mb-auto-reg" type="number" min="0" step="1" value="0" inputmode="numeric" aria-label="Tự reg ở ngưỡng" title="Khi số tài khoản Phase 2 consistent (state=persistent, chưa lưu trữ) thấp hơn ngưỡng này, server tự tạo job Phase 1+2+harvest đúng phần thiếu (trừ job Phase 2 đang queued/assigned/running). Không chạy khi queue Phase 3 đang Pause. 0 = tắt.">
@@ -651,7 +651,7 @@
             </div>
             <div class="stat mb-stat">
                 <span class="stat-label" title="Số tài khoản Phase 3 đã succeeded nhưng chưa tải xuống (downloaded_at IS NULL). Đây là số đang tính vào mục tiêu Phase 3.">Acc phase 3</span>
-                <span class="stat-value"><span id="mb-phase3-bin">—</span> <span class="mb-stat-unit">acc</span></span>
+                <span class="stat-value mb-stat-value"><span id="mb-phase3-bin">—</span><span class="mb-stat-unit">acc</span></span>
                 <button class="btn primary small mb-download" type="button" id="mb-phase3-download" title="Tải các tài khoản Phase 3 đã harvest chưa tải xuống. Tài khoản đã tải rời khỏi bin trong kho và không còn tính vào mục tiêu Phase 3; server có thể copy bù ở lượt tự động kế tiếp.">Download</button>
                 <label class="mb-threshold">
                     <span>Tự reg ở ngưỡng:</span>

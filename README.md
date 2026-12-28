@@ -211,12 +211,13 @@ ticks or concurrent server requests cannot duplicate work:
   to Phase 3 jobs for the shortfall with `max_attempts=1`. Failed and canceled
   jobs are never retried or requeued automatically. `0` disables this rule.
 
-All three Master Board bin cards append the `acc` unit, and the Phase 3 card
-shows only `pending_download` (succeeded jobs not yet downloaded) above the
-**Download** button and its `Tự reg ở ngưỡng:` threshold. The summary API still
-exposes archive-inclusive counters such as `harvested_total` and `phase2_bin`,
-but the card and `phase3_target` use pending-download work, not the whole
-archive.
+All three Master Board bin cards place the `acc` unit below the count. The
+Phase 3 card shows only `pending_download`, with **Download** directly below
+`acc` and its `Tự reg ở ngưỡng:` threshold at the bottom. Phase 3 runner rows
+align light, ready/maintenance badge, proxy count and **Edit** in fixed
+columns. The summary API still exposes archive-inclusive counters such as
+`harvested_total` and `phase2_bin`, but the card and `phase3_target` use
+pending-download work, not the whole archive.
 
 When `phase3.queue_state.paused` is true (or that singleton row is missing),
 none of the three rules acts: no Google profile/buy call, no Phase 2 job and no

@@ -195,7 +195,7 @@ function phase3RunnerRow(runner, onEdit) {
     }
     return el("div", { class: "mb-runner-row" }, [
         el("div", { class: "mb-runner-name", text: runner.name || runner.id || "—", title: runner.name || "" }),
-        el("div", { class: "mb-runner-actions" }, actions),
+        el("div", { class: "mb-runner-actions mb-runner-p3-actions" }, actions),
     ]);
 }
 

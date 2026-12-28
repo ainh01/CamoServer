@@ -103,12 +103,17 @@
     cursor: default;
 }
 
+.mb-stat-value {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+}
+
 .mb-stat-unit {
     color: var(--muted);
-    font-family: inherit;
-    font-size: 0.32em;
-    font-weight: 500;
-    letter-spacing: 0;
+    font: 600 11px/1 var(--mono);
+    letter-spacing: 0.06em;
 }
 
 .mb-threshold {
@@ -141,7 +146,7 @@
 }
 
 .mb-download {
-    margin-top: auto;
+    margin-top: 0;
 }
 
 .mb-runners {
@@ -172,6 +177,33 @@
     align-items: center;
     gap: 8px;
     flex: none;
+}
+
+.mb-runner-p3-actions {
+    display: grid;
+    grid-template-columns: 14px 80px 88px 52px;
+    align-items: center;
+    column-gap: 10px;
+}
+
+.mb-runner-p3-actions .mb-runner-light {
+    justify-self: center;
+}
+
+.mb-runner-p3-actions .badge {
+    justify-content: center;
+    width: 80px;
+    white-space: nowrap;
+}
+
+.mb-runner-p3-actions .mb-runner-proxy {
+    width: 88px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.mb-runner-p3-actions .btn {
+    width: 52px;
 }
 
 .mb-runner-light {
