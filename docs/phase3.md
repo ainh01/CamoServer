@@ -104,10 +104,10 @@ One more button in the tab bar, one page, one script file. The page has:
   and the target count. Downloading lowers it, so the next automation tick may
   copy replacement Phase 3 jobs from eligible consistent accounts. The main
   summary still exposes archive-inclusive `harvested_total` and `phase2_bin`
-  for other consumers; the Phase 3 card shows only `pending_download` (with
-  `acc` below the count, like the other Master Board bin cards), **Download**
-  directly below `acc`, and its `Tự reg ở ngưỡng:` threshold. Phase 3 runner
-  rows align light, ready/maintenance badge, proxy count and **Edit** in fixed
+  for other consumers; the Phase 3 card uses an `h2` headline (`Acc phase 3`)
+  and shows only `pending_download`, **Download** directly below the count,
+  and its `Tự reg ở ngưỡng:` threshold, with no unit label. Phase 3 runner rows
+  align light, ready/maintenance badge, proxy count and **Edit** in fixed
   columns.
 - **Master Board automation:** the server evaluates `auto_buy_below` (available
   Google accounts, `state='available'` and not archived, below threshold → buy

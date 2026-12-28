@@ -103,17 +103,8 @@
     cursor: default;
 }
 
-.mb-stat-value {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
-}
-
-.mb-stat-unit {
-    color: var(--muted);
-    font: 600 11px/1 var(--mono);
-    letter-spacing: 0.06em;
+.mb-stat > h2::before {
+    content: none;
 }
 
 .mb-threshold {

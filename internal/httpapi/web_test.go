@@ -65,7 +65,9 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"downloaded_at IS NULL",
 		"0 = tắt",
 		"Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động",
-		`<span class="mb-stat-unit">acc</span>`,
+		"<h2>Google mail</h2>",
+		"<h2>Acc Phase 2</h2>",
+		"<h2 title=\"Số tài khoản Phase 3",
 		"không tự retry job lỗi",
 		"không còn tính vào mục tiêu Phase 3",
 	} {
@@ -73,7 +75,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)
 		}
 	}
-	for _, forbidden := range []string{"Lưu trữ:", "gồm đã tải", "Mục tiêu Phase 3 tổng", "Trong kho:", "Tự copy ở ngưỡng"} {
+	for _, forbidden := range []string{"Lưu trữ:", "gồm đã tải", "Mục tiêu Phase 3 tổng", "Trong kho:", "Tự copy ở ngưỡng", "mb-stat-unit"} {
 		if strings.Contains(html, forbidden) {
 			t.Errorf("index.html still contains stale archive/target wording %q", forbidden)
 		}
