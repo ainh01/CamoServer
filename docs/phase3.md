@@ -100,9 +100,11 @@ One more button in the tab bar, one page, one script file. The page has:
   the format of `accounts.txt`, and moves their copied accounts to the
   archive in the same transaction. A downloaded job is never returned again.
   `GET /api/v3/summary` reports `pending_download` for succeeded jobs not yet
-  exported, and `pending_download` plus active copied jobs is the automation
-  target count. Downloading lowers it, so the next automation tick may
-  copy replacement Phase 3 jobs from eligible consistent accounts. The main
+  exported. Downloading archives their live harvested accounts, which lowers
+  the live `state='harvested' AND deleted_at IS NULL` count used by the Master
+  Board **Acc phase 3** figure and `phase3_target`, so the next automation tick
+  may copy replacement Phase 3 jobs if that total plus active copied jobs is
+  below `phase3_target`. The main
   summary still exposes archive-inclusive `harvested_total` and `phase2_bin`
   for other consumers; the Phase 3 card uses an `h2` headline (`Acc phase 3`)
   shows live non-archived harvested Roblox accounts (`roblox.harvested`,
@@ -118,12 +120,13 @@ One more button in the tab bar, one page, one script file. The page has:
   (persistent Phase 2 accounts, `state='persistent'` and not archived, below
   threshold → create `phase1_phase2_harvest` jobs for the shortfall minus active
   jobs that will produce consistent accounts) and `phase3_target`
-  (`pending_download`, meaning `state='succeeded' AND downloaded_at IS NULL`,
-  plus active copied Phase 3 jobs `state IN ('queued','assigned','running')`
-  with `roblox_account_id IS NOT NULL`; when below target → copy consistent
-  accounts to Phase 3 jobs for the shortfall with `max_attempts=1`; failed and
-  canceled jobs are not retried automatically, though a later deficit may copy
-  different eligible accounts).
+  (live non-archived harvested accounts `roblox_accounts` `state='harvested'
+  AND `deleted_at IS NULL` — the same figure as the Acc phase 3 card — plus
+  active copied Phase 3 jobs `state IN ('queued','assigned','running')` with
+  `roblox_account_id IS NOT NULL`; only when that sum is below target → copy
+  consistent accounts for the shortfall with `max_attempts=1`, never filling
+  past an already-satisfied threshold; failed and canceled jobs are not retried
+  automatically, though a later deficit may copy different eligible accounts).
   A threshold of `0` disables that rule before any external call or job insert.
   While `phase3.queue_state.paused` is true (or that singleton row is missing)
   none of the three rules acts, and no rule ever resumes the queue; only an

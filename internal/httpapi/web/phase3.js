@@ -446,7 +446,7 @@
                 return;
             }
             saveTextFile("phase3-succeeded.txt", text);
-            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the pending bin and no longer count toward the Phase 3 target, so replacement jobs may be copied.`);
+            toast(`Downloaded ${lines.toLocaleString()} account${lines === 1 ? "" : "s"}; downloaded accounts left the harvested bin and no longer count toward the Phase 3 target, so replacement jobs may be copied.`);
         } catch (error) {
             toast(error.message, true);
         } finally {

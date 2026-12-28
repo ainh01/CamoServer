@@ -563,80 +563,89 @@ func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
 	}
 }
 
-func TestMasterboardPhase3TargetCountsPendingOnly(t *testing.T) {
+func TestMasterboardPhase3TargetCountsLiveHarvested(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
 	setMasterboardSettings(t, env, 0, 0, 3)
 	consistent := make([]uuid.UUID, 0, 4)
 	for i := 1; i <= 4; i++ {
-		consistent = append(consistent, insertRoblox(t, env, fmt.Sprintf("pending_consistent_%d", i), fmt.Sprintf("pending_cookie_%d", i), "persistent", false))
+		consistent = append(consistent, insertRoblox(t, env, fmt.Sprintf("live_consistent_%d", i), fmt.Sprintf("live_cookie_%d", i), "persistent", false))
 		if _, err := env.main.DB.Exec(ctx, `UPDATE roblox_accounts SET created_at=$2 WHERE id=$1`, consistent[i-1], time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	liveHarvested := insertRoblox(t, env, "live_harvested", "live_harvested_cookie", "harvested", false)
+	archivedHarvested := insertRoblox(t, env, "archived_harvested", "archived_harvested_cookie", "harvested", true)
 	reservedAccount := insertRoblox(t, env, "reserved_account", "reserved_cookie", "persistent", true)
-	insertJob := func(account *uuid.UUID, state string, payload string, downloaded bool, finished bool) uuid.UUID {
+	insertJob := func(account *uuid.UUID, state string, downloaded bool) uuid.UUID {
 		t.Helper()
 		id := uuid.New()
 		if _, err := env.main.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,state,max_attempts,downloaded_at,finished_at)
-			VALUES($1,$2,$3::jsonb,$4,$5,1,CASE WHEN $6 THEN now() END,CASE WHEN $7 THEN now() END)`, id, account, payload, "pending-target-"+id.String(), state, downloaded, finished); err != nil {
+			VALUES($1,$2,'{}'::jsonb,$3,$4,1,CASE WHEN $5 THEN now() END,CASE WHEN $4<>'queued' THEN now() END)`, id, account, "target-"+id.String(), state, downloaded); err != nil {
 			t.Fatal(err)
 		}
 		return id
 	}
-	insertJob(nil, "succeeded", `{"username":"downloaded","password":"pw","cookie":"downloaded_cookie"}`, true, true)
-	pendingID := insertJob(nil, "succeeded", `{"username":"pending","password":"pw","cookie":"pending_cookie"}`, false, true)
-	insertJob(nil, "failed", `{"username":"failed","password":"pw","cookie":"failed_cookie"}`, false, true)
-	insertJob(nil, "canceled", `{"username":"canceled","password":"pw","cookie":"canceled_cookie"}`, false, true)
-	insertJob(&reservedAccount, "queued", `{"username":"reserved","password":"pw","cookie":"reserved_cookie"}`, false, false)
+	insertJob(&liveHarvested, "succeeded", true)
+	insertJob(&archivedHarvested, "succeeded", false)
+	insertJob(nil, "failed", false)
+	insertJob(nil, "canceled", false)
+	activeJobID := insertJob(&reservedAccount, "queued", false)
 
-	readPhase3Summary := func() map[string]int {
-		t.Helper()
-		code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/summary", nil)
-		if code != http.StatusOK {
-			t.Fatalf("summary status %d: %s", code, body)
-		}
-		var summary map[string]int
-		if err := json.Unmarshal([]byte(body), &summary); err != nil {
-			t.Fatal(err)
-		}
-		return summary
-	}
-	if summary := readPhase3Summary(); summary["pending_download"] != 1 || summary["succeeded"] != 2 || summary["failed"] != 1 || summary["canceled"] != 1 || summary["queued"] != 1 {
-		t.Fatalf("unexpected initial Phase 3 summary: %#v", summary)
-	}
 	copied, err := env.store.EnsureHarvestedTarget(ctx)
 	if err != nil || copied != 1 {
-		t.Fatalf("target 3 with 1 pending + 1 active should copy 1, got copied=%d err=%v", copied, err)
+		t.Fatalf("target 3 with 1 live harvested + 1 active should copy 1 (pending and archived rows do not add to it), got copied=%d err=%v", copied, err)
 	}
-	var copiedAccount uuid.UUID
-	if err := env.main.DB.QueryRow(ctx, `SELECT roblox_account_id FROM phase3.jobs WHERE cookie_hash=encode(sha256(convert_to('pending_cookie_1','UTF8')),'hex')`).Scan(&copiedAccount); err != nil {
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+		t.Fatalf("1 live harvested + 2 active should satisfy target 3, got copied=%d err=%v", copied, err)
+	}
+	if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.jobs SET state='failed', finished_at=now() WHERE id=$1`, activeJobID); err != nil {
 		t.Fatal(err)
 	}
-	if copiedAccount != consistent[0] {
-		t.Fatalf("copied account = %s, want %s", copiedAccount, consistent[0])
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 1 {
+		t.Fatalf("1 live harvested + 1 active after failure should copy 1 new account, got copied=%d err=%v", copied, err)
 	}
-	code, exported := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/export", nil)
-	if code != http.StatusOK || !strings.Contains(exported, "pending:pw:pending_cookie") {
-		t.Fatalf("export pending job status=%d body=%q", code, exported)
-	}
-	if summary := readPhase3Summary(); summary["pending_download"] != 0 {
-		t.Fatalf("download did not clear pending_download: %#v", summary)
-	}
-	var downloaded bool
-	if err := env.main.DB.QueryRow(ctx, `SELECT downloaded_at IS NOT NULL FROM phase3.jobs WHERE id=$1`, pendingID).Scan(&downloaded); err != nil || !downloaded {
-		t.Fatalf("pending job not marked downloaded: downloaded=%v err=%v", downloaded, err)
-	}
-	copied, err = env.store.EnsureHarvestedTarget(ctx)
-	if err != nil || copied != 1 {
-		t.Fatalf("after download, target 3 with 2 active should copy 1, got copied=%d err=%v", copied, err)
-	}
-	var persistent int
-	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL`).Scan(&persistent); err != nil {
+	var failedJobs, activeJobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state='failed'), count(*) FILTER (WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL) FROM phase3.jobs`).Scan(&failedJobs, &activeJobs); err != nil {
 		t.Fatal(err)
 	}
-	if persistent != 2 {
-		t.Fatalf("expected 2 consistent accounts left after copying 2 of 4, got %d", persistent)
+	if failedJobs != 2 || activeJobs != 2 {
+		t.Fatalf("expected failed jobs untouched and 2 active jobs (sum with 1 harvested >= 3), failed=%d active=%d", failedJobs, activeJobs)
+	}
+}
+
+func TestMasterboardPhase3TargetDoesNotFillAboveLiveHarvested(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettings(t, env, 0, 0, 40)
+	for i := 0; i < 163; i++ {
+		account := insertRoblox(t, env, fmt.Sprintf("harv_%d", i), fmt.Sprintf("harv_cookie_%d", i), "harvested", false)
+		if i >= 131 {
+			if _, err := env.main.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,state,max_attempts) VALUES($1,$2,'{}'::jsonb,$3,'queued',1)`, uuid.New(), account, fmt.Sprintf("harv-hash-%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for i := 0; i < 32; i++ {
+		account := insertRoblox(t, env, fmt.Sprintf("copied_%d", i), fmt.Sprintf("copied_cookie_%d", i), "persistent", true)
+		if _, err := env.main.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,roblox_account_id,payload,cookie_hash,state,max_attempts) VALUES($1,$2,'{}'::jsonb,$3,'queued',1)`, uuid.New(), account, fmt.Sprintf("copied-hash-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := 0
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	copied, err := env.store.EnsureHarvestedTarget(ctx)
+	if err != nil || copied != 0 {
+		t.Fatalf("163 live harvested > target 40 must copy nothing, got copied=%d err=%v", copied, err)
+	}
+	after := 0
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("Phase 3 job count changed from %d to %d while target already exceeded", before, after)
 	}
 }
 
@@ -669,7 +678,7 @@ func TestMasterboardPhase3TargetConcurrentShortfall(t *testing.T) {
 		total += results[i]
 	}
 	if total != 3 {
-		t.Fatalf("expected pending-download shortfall 3 copied once, got %d", total)
+		t.Fatalf("expected harvested shortfall 3 copied once, got %d", total)
 	}
 	var jobs int
 	if err := env.store.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).Scan(&jobs); err != nil {

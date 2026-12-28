@@ -1024,13 +1024,13 @@ func (s *Store) EnsureHarvestedTarget(ctx context.Context) (int, error) {
 	if err := healCopiedAccounts(ctx, tx); err != nil {
 		return 0, err
 	}
-	var pending, inflight int
+	var harvested, inflight int
 	if err := tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM phase3.jobs WHERE `+pendingDownloadPredicate+`),
-		(SELECT count(*) FROM phase3.jobs WHERE `+activeCopiedPredicate+`)`).Scan(&pending, &inflight); err != nil {
+		(SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL),
+		(SELECT count(*) FROM phase3.jobs WHERE `+activeCopiedPredicate+`)`).Scan(&harvested, &inflight); err != nil {
 		return 0, err
 	}
-	shortfall := target - pending - inflight
+	shortfall := target - harvested - inflight
 	if shortfall <= 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err

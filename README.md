@@ -206,12 +206,15 @@ ticks or concurrent server requests cannot duplicate work:
   server creates `phase1_phase2_harvest` jobs for the shortfall, subtracting
   queued, assigned and running jobs that will produce consistent accounts. `0`
   disables this rule.
-- `phase3_target` — counts Phase 3 jobs that are `state='succeeded' AND
-  downloaded_at IS NULL` (`pending_download`) plus active copied Phase 3 jobs
+- `phase3_target` — compares against the same live non-archived harvested count
+  shown on the Acc phase 3 card (`roblox_accounts` with `state='harvested' AND
+  deleted_at IS NULL`) plus active copied Phase 3 jobs
   (`state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).
-  When that total is below the threshold, the server copies consistent accounts
-  to Phase 3 jobs for the shortfall with `max_attempts=1`. Failed and canceled
-  jobs are never retried or requeued automatically. `0` disables this rule.
+  Only when that total is below the threshold does the server copy consistent
+  accounts for the shortfall with `max_attempts=1`; if the live harvested count
+  already meets or exceeds the threshold, it creates nothing. Failed and
+  canceled jobs are never retried or requeued automatically. `0` disables this
+  rule.
 
 The three Master Board bin cards use `h2` headlines (`Google mail`, `Acc Phase
 2`, `Acc phase 3`) and show only the bare count. Acc Phase 2 shows live
@@ -219,13 +222,12 @@ non-archived consistent accounts (`roblox.persistent`), and Acc phase 3 shows
 live non-archived harvested accounts (`roblox.harvested`, `state='harvested'
 AND `deleted_at IS NULL`, matching the Roblox accounts Harvested export box),
 with **Download** directly below the count and its `Tự reg
-ở ngưỡng:` threshold at the bottom. The automation target `phase3_target` still
-counts `pending_download` plus active copied jobs independently of that card
-figure. Phase 3 runner rows align light,
-ready/maintenance badge, proxy count and **Edit** in fixed columns. The
-summary API still exposes archive-inclusive counters such as `harvested_total`
-and `phase2_bin`, but the card and `phase3_target` use pending-download work,
-not the whole archive.
+ở ngưỡng:` threshold at the bottom. The automation target `phase3_target` uses
+that same live non-archived `roblox.harvested` count plus active copied jobs.
+Phase 3 runner rows align light, ready/maintenance badge, proxy count and
+**Edit** in fixed columns. The summary API still exposes archive-inclusive
+counters such as `harvested_total` and `phase2_bin`, but neither the card nor
+`phase3_target` uses the whole archive.
 
 When `phase3.queue_state.paused` is true (or that singleton row is missing),
 none of the three rules acts: no Google profile/buy call, no Phase 2 job and no
@@ -237,10 +239,10 @@ and no rule ever resumes the queue; only an explicit **Resume** changes it.
 **Download** (`GET /api/v3/jobs/export`, also triggered by **Download** in the
 UI) exports only `succeeded` jobs with `downloaded_at IS NULL`, marks them
 downloaded, and archives their harvested rows in one transaction, so they leave
-the live/pending bin and are never exported again. Downloaded jobs no longer
-count toward `phase3_target`; the next automation tick may copy replacement
-Phase 3 jobs from eligible consistent accounts while the pending plus active
-count stays below the target.
+the live harvested bin and are never exported again. Because download archives
+the live harvested accounts, it lowers `roblox.harvested`; the next automation
+tick copies replacement Phase 3 jobs only if live harvested plus active copied
+jobs has fallen below `phase3_target`.
 
 ### Phase 3 runner live sync
 

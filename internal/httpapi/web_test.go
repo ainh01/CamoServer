@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -63,7 +64,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"Tự reg ở ngưỡng:",
 		"state=available",
 		"state=persistent",
-		"downloaded_at IS NULL",
+		"Download lưu trữ acc harvested",
 		"0 = tắt",
 		"Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động",
 		"<h2>Google mail</h2>",
@@ -93,8 +94,15 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 	if !strings.Contains(masterboard, "roblox.persistent") || !strings.Contains(masterboard, "roblox.harvested ||") || strings.Contains(masterboard, "roblox.harvested_total") || strings.Contains(masterboard, "roblox.phase2_bin") {
 		t.Error("masterboard.js must show live non-archived persistent as Acc Phase 2 and live non-archived harvested as Acc phase 3")
 	}
+	phase3Store, err := os.ReadFile("../phase3/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(phase3Store), "SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL") || strings.Contains(string(phase3Store), "WHERE `+pendingDownloadPredicate") {
+		t.Error("EnsureHarvestedTarget must count live non-archived harvested accounts, not pending downloads")
+	}
 	for name, body := range map[string]string{"masterboard.js": masterboard, "phase3.js": read("/phase3.js")} {
-		if !strings.Contains(body, "downloaded accounts left the pending bin") || !strings.Contains(body, "no longer count toward the Phase 3 target") {
+		if !strings.Contains(body, "downloaded accounts left the harvested bin") || !strings.Contains(body, "no longer count toward the Phase 3 target") {
 			t.Errorf("%s download wording must explain that downloaded accounts leave the pending target", name)
 		}
 	}
