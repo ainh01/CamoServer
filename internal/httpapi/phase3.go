@@ -31,6 +31,7 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("GET /api/v3/jobs/export", a.exportJobs)
 	mux.HandleFunc("POST /api/v3/jobs", a.createJobs)
 	mux.HandleFunc("POST /api/v3/jobs/copy-consistent", a.copyConsistent)
+	mux.HandleFunc("POST /api/v3/jobs/cancel-running", a.cancelRunningJobs)
 	mux.HandleFunc("POST /api/v3/jobs/clean-done", a.cleanDoneJobs)
 	mux.HandleFunc("GET /api/v3/jobs/{id}", a.getJob)
 	mux.HandleFunc("GET /api/v3/jobs/{id}/events", a.jobEvents)
@@ -457,6 +458,20 @@ func (a *phase3API) cleanDoneJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"cleaned": cleaned})
+}
+
+func (a *phase3API) cancelRunningJobs(w http.ResponseWriter, r *http.Request) {
+	targets, err := a.store.CancelRunningJobs(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	for _, target := range targets {
+		if target.RunnerID != nil && target.AttemptID != nil {
+			a.websocket.Cancel(target.JobID, *target.RunnerID, *target.AttemptID)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"canceled": len(targets)})
 }
 
 func (a *phase3API) exportJobs(w http.ResponseWriter, r *http.Request) {

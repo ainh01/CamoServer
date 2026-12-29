@@ -13,6 +13,7 @@
     let runnerSaving = false;
     let phase3Enabled = null;
     let phase3Toggling = false;
+    let cancelAllBusy = false;
     let lastSnapshotSeq = 0;
 
     function mbVisible() {
@@ -623,6 +624,25 @@
         }
     }
 
+    async function cancelAllPhase3() {
+        const button = $("mb-phase3-cancel-all");
+        if (!button || button.disabled || cancelAllBusy) return;
+        if (!confirm("Cancel all running Phase 3 jobs?")) return;
+        cancelAllBusy = true;
+        button.disabled = true;
+        try {
+            const { data } = await api("/api/v3/jobs/cancel-running", { method: "POST" });
+            const count = Number(data && data.canceled) || 0;
+            toast(count ? `Cancel requested for ${count.toLocaleString()} running Phase 3 job${count === 1 ? "" : "s"}.` : "No running Phase 3 jobs.");
+            await loadBoard();
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            cancelAllBusy = false;
+            button.disabled = false;
+        }
+    }
+
     function scheduleRefresh() {
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => {
@@ -646,6 +666,7 @@
     $("mb-auto-reg").addEventListener("change", saveSettings);
     $("mb-phase3-target").addEventListener("change", saveSettings);
     $("mb-phase3-download").addEventListener("click", downloadPhase3);
+    $("mb-phase3-cancel-all").addEventListener("click", cancelAllPhase3);
     $("mb-phase3-toggle").addEventListener("click", togglePhase3);
     $("mb-runner-cancel").addEventListener("click", closeRunnerEditor);
     $("mb-runner-form").addEventListener("submit", saveRunner);

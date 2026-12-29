@@ -671,6 +671,63 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	}
 }
 
+func TestPhase3CancelRunningJobs(t *testing.T) {
+	env := newPhase3(t)
+	if code, body := p3Create(t, env, "u1:p1:cookie_one\nu2:p2:cookie_two\nu3:p3:cookie_three", 2); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "machine", 2)
+	first := p3Ready(t, conn)
+	second := p3Ready(t, conn)
+	if first.Type != "job.assign" || second.Type != "job.assign" || first.JobID == second.JobID {
+		t.Fatalf("expected two different assignments: %#v %#v", first, second)
+	}
+	if queued := p3Queued(t, env); len(queued) != 1 {
+		t.Fatalf("expected one queued job: %#v", queued)
+	}
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"canceled":2`) {
+		t.Fatalf("cancel running: %d %s", code, body)
+	}
+	notified := map[uuid.UUID]bool{}
+	for i := 0; i < 2; i++ {
+		cancelMsg := readEnvelope(t, conn)
+		if cancelMsg.Type != "job.cancel" {
+			t.Fatalf("expected job.cancel, got %#v", cancelMsg)
+		}
+		notified[cancelMsg.JobID] = true
+	}
+	if !notified[first.JobID] || !notified[second.JobID] {
+		t.Fatalf("missing cancel notifications: %#v", notified)
+	}
+	for _, msg := range []runnerhub.Envelope{first, second} {
+		job := p3Job(t, env, msg.JobID.String())
+		if job["cancel_requested"] != true {
+			t.Fatalf("job %s did not record cancel request: %#v", msg.JobID, job)
+		}
+	}
+	if queued := p3Queued(t, env); len(queued) != 1 {
+		t.Fatalf("cancel running must leave queued jobs alone: %#v", queued)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil); code != http.StatusOK || !strings.Contains(body, `"canceled":2`) {
+		t.Fatalf("second cancel running: %d %s", code, body)
+	}
+	for i := 0; i < 2; i++ {
+		if cancelMsg := readEnvelope(t, conn); cancelMsg.Type != "job.cancel" {
+			t.Fatalf("expected repeated job.cancel, got %#v", cancelMsg)
+		}
+	}
+	for _, msg := range []runnerhub.Envelope{first, second} {
+		if ack := p3Result(t, conn, msg, map[string]any{"outcome": "canceled"}); ack.Type != "job.ack_result" {
+			t.Fatalf("cancel confirmation: %#v", ack)
+		}
+	}
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"canceled":0`) {
+		t.Fatalf("cancel running with only queued jobs: %d %s", code, body)
+	}
+}
+
 func TestPhase3QueuedCancelRestoresConsistent(t *testing.T) {
 	env := newPhase3(t)
 	cookie := p3Cookie("121212121", "restore")

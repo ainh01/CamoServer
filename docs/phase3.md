@@ -94,7 +94,10 @@ One more button in the tab bar, one page, one script file. The page has:
   revision. The stored name is authoritative: a reconnect keeps it unless
   `runner.hello` sends `name_changed: true`, and `runner.welcome` returns the
   confirmed snapshot and name so the machine adopts them. The legacy
-  `PUT /api/v3/runners/{id}` remains an atomic direct edit.
+  `PUT /api/v3/runners/{id}` remains an atomic direct edit. The Master Board
+  Runner Phase 3 card has **Cancel all**, which requests cancellation for every
+  assigned or running Phase 3 job, notifies their runners, and leaves queued
+  jobs untouched.
 - **Download:** writes the `username:password:cookie` lines of the
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the
@@ -367,6 +370,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
 | `POST /api/v3/queue/resume` | Resume assignment |
 | `GET /api/v3/jobs` | Paginated jobs with `items` and `total`; `limit`, `offset`, `state`, `q` |
+| `POST /api/v3/jobs/cancel-running` | Request cancellation of every assigned or running job (queued jobs are kept); notifies their runners and returns `{canceled}` |
 | `POST /api/v3/jobs/clean-done` | Delete succeeded, failed and canceled jobs (queued and active kept); returns `{cleaned}` |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
