@@ -26,6 +26,10 @@ func New(s *store.Store, hub *runnerhub.Hub, ws *runnerhub.Service) http.Handler
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /readyz", a.ready)
+	mux.HandleFunc("GET /login", loginPageHandler)
+	mux.HandleFunc("POST /login", loginHandler)
+	mux.HandleFunc("GET /login.css", loginCSSHandler)
+	mux.HandleFunc("GET /logout", logoutHandler)
 	mux.HandleFunc("GET /api/v1/masterboard/money", a.masterboard("money"))
 	mux.HandleFunc("GET /api/v1/masterboard/settings", a.masterboardSettings)
 	mux.HandleFunc("PUT /api/v1/masterboard/settings", a.updateMasterboardSettings)
@@ -37,7 +41,7 @@ func New(s *store.Store, hub *runnerhub.Hub, ws *runnerhub.Service) http.Handler
 	a.downloadRoutes(mux)
 	a.jobRoutes(mux)
 	a.loopRoutes(mux)
-	mux.Handle("GET /", webUI())
+	mux.Handle("GET /", uiWebUI())
 	return mux
 }
 

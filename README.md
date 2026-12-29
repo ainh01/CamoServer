@@ -80,7 +80,8 @@ any number of failed historical sessions.
 ## Browser control panel
 
 Open `http://127.0.0.1:3323/` in a browser. The built-in page is served by the
-server binary (plain HTML/CSS/JS embedded in the Go build) and covers the
+server binary (plain HTML/CSS/JS embedded in the Go build). It first asks for
+the hardcoded UI login (`nhat` / `1234`), then covers the
 everyday workflow without using the API directly:
 
 - **Overview** shows inventory counts, connected runners and recent jobs.

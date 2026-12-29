@@ -10,8 +10,113 @@ import (
 	"camoucat.local/server/internal/httpapi"
 )
 
+func uiLoginCookie(t *testing.T, handler http.Handler) *http.Cookie {
+	t.Helper()
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("username=nhat&password=1234"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+		t.Fatalf("login: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == "camoucat_ui_session" {
+			if !cookie.HttpOnly || cookie.Path != "/" || cookie.MaxAge != 24*60*60 {
+				t.Fatalf("session cookie = %#v", cookie)
+			}
+			return cookie
+		}
+	}
+	t.Fatal("login did not set a session cookie")
+	return nil
+}
+
+func TestWebUILoginGate(t *testing.T) {
+	handler := httpapi.New(nil, nil, nil)
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Sign in to open the control panel") || strings.Contains(w.Body.String(), "<title>Camoucat Control</title>") {
+		t.Fatalf("unauthenticated / should show login, got %d", w.Code)
+	}
+	for _, path := range []string{"/app.js", "/masterboard.js", "/phase3.js", "/app.css"} {
+		w = httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "login-card") {
+			t.Fatalf("unauthenticated %s should show login, got %d", path, w.Code)
+		}
+	}
+
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/login.css", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ".login-card") {
+		t.Fatalf("login.css should be public for the login page, got %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("username=nhat&password=wrong"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/login?error=1" || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("bad login: %d %q cookies=%d", w.Code, w.Header().Get("Location"), len(w.Result().Cookies()))
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"ok"`) {
+		t.Fatalf("healthz must stay public: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/missing", nil))
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "not_found") {
+		t.Fatalf("API routes must stay outside the UI gate: %d %s", w.Code, w.Body.String())
+	}
+
+	cookie := uiLoginCookie(t, handler)
+	for _, asset := range []struct {
+		path string
+		want string
+	}{
+		{"/", "<title>Camoucat Control</title>"},
+		{"/app.js", "/api/v1/jobs"},
+		{"/app.css", ".topbar"},
+		{"/phase3.js", "/api/v3"},
+		{"/phase3.css", ".p3-stats"},
+	} {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, asset.path, nil)
+		req.AddCookie(cookie)
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("authenticated %s returned %d", asset.path, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), asset.want) {
+			t.Errorf("%s does not contain %q", asset.path, asset.want)
+		}
+		if w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s is missing the no-store cache header", asset.path)
+		}
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/logout", nil)
+	req.AddCookie(cookie)
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/login" {
+		t.Fatalf("logout: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	cleared := false
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "camoucat_ui_session" && c.Value == "" && c.MaxAge <= 0 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("logout should clear the session cookie")
+	}
+}
+
 func TestWebUIServed(t *testing.T) {
 	handler := httpapi.New(nil, nil, nil)
+	cookie := uiLoginCookie(t, handler)
 	for _, asset := range []struct {
 		path string
 		want string
@@ -23,7 +128,9 @@ func TestWebUIServed(t *testing.T) {
 		{"/phase3.css", ".p3-stats"},
 	} {
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, asset.path, nil))
+		req := httptest.NewRequest(http.MethodGet, asset.path, nil)
+		req.AddCookie(cookie)
+		handler.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s returned %d", asset.path, w.Code)
 		}
@@ -44,10 +151,13 @@ func TestWebUIServed(t *testing.T) {
 
 func TestWebUIMasterboardDefinitions(t *testing.T) {
 	handler := httpapi.New(nil, nil, nil)
+	cookie := uiLoginCookie(t, handler)
 	read := func(path string) string {
 		t.Helper()
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		handler.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("%s returned %d", path, w.Code)
 		}
