@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,9 @@ func newPhase3(t *testing.T) p3Env {
 		t.Fatal(err)
 	}
 	if err := p3.SetQueuePaused(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,state,slot_limit,connected) VALUES($1,'capacity-runner','ready',10,true)`, uuid.New()); err != nil {
 		t.Fatal(err)
 	}
 	mainHub, phase3Hub := runnerhub.New(), runnerhub.New()
@@ -882,12 +886,16 @@ func TestPhase3LeaseCapacityExpiryAndIsolation(t *testing.T) {
 		t.Fatalf("create: %d %s", code, body)
 	}
 
+	beforeRunners, err := env.store.ListRunners(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mainConn, _ := p3Dial(t, env.mainURL, "/ws/runner", "main-runner", 1)
 	if msg := p3Ready(t, mainConn); msg.Type != "runner.idle" {
 		t.Fatalf("main runner received a Phase 3 job: %#v", msg)
 	}
 	runners, err := env.store.ListRunners(ctx)
-	if err != nil || len(runners) != 0 {
+	if err != nil || len(runners) != len(beforeRunners) {
 		t.Fatalf("main runner registered in phase3: %v %#v", err, runners)
 	}
 
@@ -1345,6 +1353,101 @@ func TestPhase3CreateLimit(t *testing.T) {
 		"text": "a:b:cookie_d", "max_attempts": 1, "limit": -1,
 	}); code != http.StatusBadRequest || !strings.Contains(body, "invalid_limit") {
 		t.Fatalf("negative limit: %d %s", code, body)
+	}
+}
+
+func TestPhase3QueueCapacityCap(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET slot_limit=2,state='ready',connected=true WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		insertRoblox(t, env, fmt.Sprintf("consistent_%d", i), fmt.Sprintf("consistent_cookie_%d", i), "persistent", false)
+	}
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil)
+	if code != http.StatusCreated || !strings.Contains(body, `"copied":6`) {
+		t.Fatalf("copy-consistent should stop at capacity 6: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":0`) {
+		t.Fatalf("copy-consistent beyond capacity: %d %s", code, body)
+	}
+	code, body = p3Create(t, env, "manual1:pass:cookie_m1\nmanual2:pass:cookie_m2", 1)
+	if code != http.StatusCreated || !strings.Contains(body, `"inserted":0`) || !strings.Contains(body, `"ignored":2`) {
+		t.Fatalf("manual import beyond capacity: %d %s", code, body)
+	}
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET slot_limit=3 WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	code, body = p3Create(t, env, "manual1:pass:cookie_m1\nmanual2:pass:cookie_m2\nmanual3:pass:cookie_m3\nmanual4:pass:cookie_m4\nmanual5:pass:cookie_m5", 1)
+	if code != http.StatusCreated || !strings.Contains(body, `"inserted":3`) || !strings.Contains(body, `"ignored":2`) {
+		t.Fatalf("manual import should fill remaining capacity: %d %s", code, body)
+	}
+	runner2 := uuid.New()
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,state,slot_limit,connected) VALUES($1,'capacity-runner-2','ready',6,true)`, runner2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		insertRoblox(t, env, fmt.Sprintf("consistent_extra_%d", i), fmt.Sprintf("consistent_extra_cookie_%d", i), "persistent", false)
+	}
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil)
+	if code != http.StatusCreated || !strings.Contains(body, `"copied":18`) {
+		t.Fatalf("copy-consistent should use all active runners: %d %s", code, body)
+	}
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET state='maintenance' WHERE id=$1`, runner2); err != nil {
+		t.Fatal(err)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":0`) {
+		t.Fatalf("maintenance runner should not add capacity: %d %s", code, body)
+	}
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET state='ready',connected=false WHERE id=$1`, runner2); err != nil {
+		t.Fatal(err)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":0`) {
+		t.Fatalf("disconnected runner should not add capacity: %d %s", code, body)
+	}
+	failedID := uuid.New()
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,state,payload,cookie_hash,max_attempts) VALUES($1,'failed','{"username":"failed","password":"p","cookie":"failed_cookie"}','failed-cookie-hash',1)`, failedID); err != nil {
+		t.Fatal(err)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+failedID.String()+"/retry", nil); code != http.StatusConflict || !strings.Contains(body, "queue capacity reached") {
+		t.Fatalf("retry beyond capacity: %d %s", code, body)
+	}
+	queued := p3Queued(t, env)
+	if len(queued) != 27 {
+		t.Fatalf("active jobs=%d, want 27", len(queued))
+	}
+	cancelID := queued[0]["id"].(string)
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+cancelID+"/cancel", nil); code != http.StatusOK {
+		t.Fatalf("cancel queued job: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/"+failedID.String()+"/retry", nil); code != http.StatusNoContent {
+		t.Fatalf("retry with room: %d %s", code, body)
+	}
+}
+
+func TestPhase3QueueCapacityAutomation(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET slot_limit=2,state='ready',connected=true WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	setMasterboardSettings(t, env, 0, 0, 100)
+	for i := 0; i < 20; i++ {
+		insertRoblox(t, env, fmt.Sprintf("auto_%d", i), fmt.Sprintf("auto_cookie_%d", i), "persistent", false)
+	}
+	copied, err := env.store.EnsureHarvestedTarget(ctx)
+	if err != nil || copied != 6 {
+		t.Fatalf("EnsureHarvestedTarget copied=%d err=%v, want 6", copied, err)
+	}
+	if queued := p3Queued(t, env); len(queued) != 6 {
+		t.Fatalf("active jobs=%d, want 6", len(queued))
+	}
+	if code, body := p3Request(t, "GET", env.mainURL+"/api/v1/roblox-accounts/summary", nil); code != http.StatusOK || !strings.Contains(body, `"persistent":14`) {
+		t.Fatalf("capacity-limited copy should leave 14 consistent accounts: %d %s", code, body)
+	}
+	if copied, err = env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+		t.Fatalf("EnsureHarvestedTarget second copied=%d err=%v, want 0", copied, err)
 	}
 }
 

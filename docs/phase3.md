@@ -62,6 +62,11 @@ One more button in the tab bar, one page, one script file. The page has:
   archived. A failed (including after max attempts), active-canceled or
   deleted job leaves it archived and never returns it to consistent. Startup migration `010_phase3_consume.sql` heals rows
   copied by older servers (succeeded jobs become harvested, the rest archived).
+- **Queue cap:** queued, assigned and running jobs together never exceed 3x
+  the sum of worker limits of connected ready runners (maintenance and
+  disconnected runners contribute 0). Copy consistent and Master Board
+  automation copy at most the remaining room, manual imports count lines past
+  the cap as `ignored`, and retry returns 409 when the queue is full.
 - **All jobs:** username, state, runner, attempt, error, created, finished,
   100 per page with Previous/Next. Filters by state and text. Actions:
   **Cancel** for a queued or active job, **Retry** for a failed job, **Delete**
@@ -364,8 +369,8 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `PUT /api/v3/runners/{id}/proxies` | Replace the runner proxy list |
 | `GET /api/v3/events` | SSE stream of snapshot changes: initial `event: snapshot` `{seq, snapshot}` per runner, then one per change; 15-second keepalive comments |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
-| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `limit` caps the non-empty rows processed (0 or omitted means all); returns inserted, duplicates, ignored and rejected lines |
-| `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, and archive the sources; returns the number inserted |
+| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `limit` caps the non-empty rows processed (0 or omitted means all); lines past the queue cap are counted as ignored; returns inserted, duplicates, ignored and rejected lines |
+| `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, archive the sources, and never exceed the remaining queue capacity (3x connected ready worker limits); returns the number inserted |
 | `GET /api/v3/queue` | Queue assignment state: `{paused}` |
 | `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
 | `POST /api/v3/queue/resume` | Resume assignment |
@@ -375,7 +380,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |
 | `POST /api/v3/jobs/{id}/cancel` | Cancel; a queued job is deleted and its copied account is restored to consistent only if it never ran, otherwise the account stays deleted; an active job waits for the runner |
-| `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt |
+| `POST /api/v3/jobs/{id}/retry` | A failed job back to `queued` with one more attempt; 409 when the queue is at capacity |
 | `DELETE /api/v3/jobs/{id}` | Delete a job that is not running (cascades events) |
 | `GET /api/v3/jobs/export` | Download the not-yet-downloaded succeeded jobs as `username:password:cookie` lines and archive their copied accounts |
 

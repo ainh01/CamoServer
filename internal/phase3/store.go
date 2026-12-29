@@ -22,6 +22,7 @@ import (
 
 const MaxImportAccounts = 100000
 const MaxRunnerProxies = 100000
+const queueCapacityFactor = 3
 
 const (
 	pendingDownloadPredicate = `state='succeeded' AND downloaded_at IS NULL`
@@ -873,16 +874,48 @@ type ImportResult struct {
 	Errors     []domain.ImportError
 }
 
+func lockQueueCapacity(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('phase3-queue-capacity',0))`)
+	return err
+}
+
+func queueRoomTx(ctx context.Context, tx pgx.Tx) (int, error) {
+	var capacity, active int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(slot_limit),0) FROM phase3.runners WHERE connected AND state='ready'`).Scan(&capacity); err != nil {
+		return 0, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running')`).Scan(&active); err != nil {
+		return 0, err
+	}
+	room := capacity*queueCapacityFactor - active
+	if room < 0 {
+		room = 0
+	}
+	return room, nil
+}
+
 func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (ImportResult, error) {
 	result := ImportResult{}
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback(ctx)
 	if runnerID != nil {
 		var exists bool
-		if err := s.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM phase3.runners WHERE id=$1)`, *runnerID).Scan(&exists); err != nil {
 			return result, err
 		}
 		if !exists {
 			return result, ErrNotFound
 		}
+	}
+	if err := lockQueueCapacity(ctx, tx); err != nil {
+		return result, err
+	}
+	room, err := queueRoomTx(ctx, tx)
+	if err != nil {
+		return result, err
 	}
 	processed := 0
 	for i, line := range strings.Split(text, "\n") {
@@ -894,6 +927,10 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 			continue
 		}
 		processed++
+		if room <= 0 {
+			result.Ignored++
+			continue
+		}
 		account, err := parseLine(line)
 		if err != nil {
 			result.Invalid++
@@ -903,17 +940,21 @@ func (s *Store) InsertAccounts(ctx context.Context, text string, maxAttempts int
 		account["finish_acc"] = finishAcc
 		payload, err := json.Marshal(account)
 		if err != nil {
-			return result, err
+			return ImportResult{}, err
 		}
-		tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.jobs(id,requested_runner_id,payload,cookie_hash,max_attempts) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, uuid.New(), runnerID, payload, cookieHash(account["cookie"].(string)), maxAttempts)
+		tag, err := tx.Exec(ctx, `INSERT INTO phase3.jobs(id,requested_runner_id,payload,cookie_hash,max_attempts) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, uuid.New(), runnerID, payload, cookieHash(account["cookie"].(string)), maxAttempts)
 		if err != nil {
-			return result, err
+			return ImportResult{}, err
 		}
 		if tag.RowsAffected() == 1 {
 			result.Inserted++
+			room--
 		} else {
 			result.Duplicates++
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ImportResult{}, err
 	}
 	return result, nil
 }
@@ -934,8 +975,21 @@ func healCopiedAccounts(ctx context.Context, tx pgx.Tx) error {
 }
 
 func copyConsistentTx(ctx context.Context, tx pgx.Tx, maxAttempts int, runnerID *uuid.UUID, finishAcc bool, limit int) (int, error) {
+	if err := lockQueueCapacity(ctx, tx); err != nil {
+		return 0, err
+	}
 	if err := healCopiedAccounts(ctx, tx); err != nil {
 		return 0, err
+	}
+	room, err := queueRoomTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if room <= 0 {
+		return 0, nil
+	}
+	if limit <= 0 || limit > room {
+		limit = room
 	}
 	tag, err := tx.Exec(ctx, `WITH eligible AS (
 			SELECT r.id FROM roblox_accounts r
@@ -944,7 +998,7 @@ func copyConsistentTx(ctx context.Context, tx pgx.Tx, maxAttempts int, runnerID 
 				AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.cookie_hash=encode(sha256(convert_to(r.cookie,'UTF8')),'hex'))
 				AND NOT EXISTS (SELECT 1 FROM jobs m WHERE m.roblox_account_id=r.id AND m.state IN ('queued','assigned','running'))
 			ORDER BY r.created_at,r.id
-			LIMIT CASE WHEN $3::int > 0 THEN $3::int ELSE NULL END
+			LIMIT $3::int
 			FOR UPDATE OF r SKIP LOCKED
 		), archived AS (
 			UPDATE roblox_accounts r SET deleted_at=now(),updated_at=now()
@@ -1259,17 +1313,32 @@ func (s *Store) CancelAllJobs(ctx context.Context) (CancelAllResult, error) {
 }
 
 func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {
-	tag, err := s.DB.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,cancel_requested=false,result=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1 AND state IN ('failed','canceled')`, id)
+	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		if _, err := s.GetJob(ctx, id); err != nil {
-			return err
-		}
+	defer tx.Rollback(ctx)
+	var state string
+	if err := tx.QueryRow(ctx, `SELECT state FROM phase3.jobs WHERE id=$1 FOR UPDATE`, id).Scan(&state); err != nil {
+		return isNotFound(err)
+	}
+	if state != "failed" && state != "canceled" {
 		return ErrConflict
 	}
-	return nil
+	if err := lockQueueCapacity(ctx, tx); err != nil {
+		return err
+	}
+	room, err := queueRoomTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if room <= 0 {
+		return fmt.Errorf("%w: phase 3 queue capacity reached", ErrConflict)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE phase3.jobs SET state='queued',max_attempts=GREATEST(max_attempts,attempt_number+1),runner_id=NULL,active_attempt_id=NULL,lease_expires_at=NULL,cancel_requested=false,result=NULL,error_code='',error_message='',finished_at=NULL WHERE id=$1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) DeleteJob(ctx context.Context, id uuid.UUID) error {
