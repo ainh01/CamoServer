@@ -435,12 +435,12 @@
     async function p3CancelAll() {
         const button = $("p3-cancel-all");
         if (!button || button.disabled) return;
-        if (!confirm("Cancel all running Phase 3 jobs?")) return;
+        if (!confirm("Cancel all queued and running Phase 3 jobs?")) return;
         button.disabled = true;
         try {
-            const { data } = await p3Api("/jobs/cancel-running", { method: "POST" });
+            const { data } = await p3Api("/jobs/cancel-all", { method: "POST" });
             const count = Number(data && data.canceled) || 0;
-            toast(count ? `Cancel requested for ${count.toLocaleString()} running Phase 3 job${count === 1 ? "" : "s"}.` : "No running Phase 3 jobs.");
+            toast(count ? `Canceled ${count.toLocaleString()} Phase 3 job${count === 1 ? "" : "s"}.` : "No Phase 3 jobs to cancel.");
             await p3Load();
         } catch (error) {
             toast(error.message, true);

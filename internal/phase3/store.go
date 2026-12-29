@@ -1155,18 +1155,8 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	}
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
 	if state == "queued" {
-
-		if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
+		if err := cancelQueuedJob(ctx, tx, id, attempts, account); err != nil {
 			return CancelTarget{}, err
-		}
-		if account != nil {
-			if attempts == 0 {
-				if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
-					return CancelTarget{}, err
-				}
-			} else if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account); err != nil {
-				return CancelTarget{}, err
-			}
 		}
 		return CancelTarget{}, tx.Commit(ctx)
 	}
@@ -1175,6 +1165,21 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 		return CancelTarget{}, err
 	}
 	return target, tx.Commit(ctx)
+}
+
+func cancelQueuedJob(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempts int, account *uuid.UUID) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM phase3.jobs WHERE id=$1`, id); err != nil {
+		return err
+	}
+	if account == nil {
+		return nil
+	}
+	if attempts == 0 {
+		_, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=NULL,updated_at=now() WHERE id=$1 AND state='persistent'`, *account)
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE roblox_accounts SET deleted_at=COALESCE(deleted_at,now()),updated_at=now() WHERE id=$1 AND state='persistent'`, *account)
+	return err
 }
 
 func requestCancel(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempt *uuid.UUID) error {
@@ -1188,54 +1193,69 @@ func requestCancel(ctx context.Context, tx pgx.Tx, id uuid.UUID, attempt *uuid.U
 	return err
 }
 
-type RunningCancelTarget struct {
+type CancelAllTarget struct {
 	JobID     uuid.UUID
 	RunnerID  *uuid.UUID
 	AttemptID *uuid.UUID
 }
 
-func (s *Store) CancelRunningJobs(ctx context.Context) ([]RunningCancelTarget, error) {
+type CancelAllResult struct {
+	Canceled int
+	Targets  []CancelAllTarget
+}
+
+func (s *Store) CancelAllJobs(ctx context.Context) (CancelAllResult, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return CancelAllResult{}, err
 	}
 	defer tx.Rollback(ctx)
-	rows, err := tx.Query(ctx, `SELECT id,runner_id,active_attempt_id,cancel_requested FROM phase3.jobs WHERE state IN ('assigned','running') ORDER BY created_at,id FOR UPDATE`)
+	rows, err := tx.Query(ctx, `SELECT id,state,attempt_number,runner_id,active_attempt_id,roblox_account_id,cancel_requested FROM phase3.jobs WHERE state IN ('queued','assigned','running') ORDER BY created_at,id FOR UPDATE`)
 	if err != nil {
-		return nil, err
+		return CancelAllResult{}, err
 	}
-	type runningJob struct {
-		id      uuid.UUID
-		runner  *uuid.UUID
-		attempt *uuid.UUID
-		already bool
+	type activeJob struct {
+		id       uuid.UUID
+		state    string
+		attempts int
+		runner   *uuid.UUID
+		attempt  *uuid.UUID
+		account  *uuid.UUID
+		already  bool
 	}
-	var jobs []runningJob
+	var jobs []activeJob
 	for rows.Next() {
-		var item runningJob
-		if err := rows.Scan(&item.id, &item.runner, &item.attempt, &item.already); err != nil {
+		var item activeJob
+		if err := rows.Scan(&item.id, &item.state, &item.attempts, &item.runner, &item.attempt, &item.account, &item.already); err != nil {
 			rows.Close()
-			return nil, err
+			return CancelAllResult{}, err
 		}
 		jobs = append(jobs, item)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return CancelAllResult{}, err
 	}
-	targets := make([]RunningCancelTarget, 0, len(jobs))
+	result := CancelAllResult{}
 	for _, item := range jobs {
+		result.Canceled++
+		if item.state == "queued" {
+			if err := cancelQueuedJob(ctx, tx, item.id, item.attempts, item.account); err != nil {
+				return CancelAllResult{}, err
+			}
+			continue
+		}
 		if !item.already {
 			if err := requestCancel(ctx, tx, item.id, item.attempt); err != nil {
-				return nil, err
+				return CancelAllResult{}, err
 			}
 		}
-		targets = append(targets, RunningCancelTarget{JobID: item.id, RunnerID: item.runner, AttemptID: item.attempt})
+		result.Targets = append(result.Targets, CancelAllTarget{JobID: item.id, RunnerID: item.runner, AttemptID: item.attempt})
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return CancelAllResult{}, err
 	}
-	return targets, nil
+	return result, nil
 }
 
 func (s *Store) RetryJob(ctx context.Context, id uuid.UUID) error {

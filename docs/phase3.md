@@ -72,9 +72,10 @@ One more button in the tab bar, one page, one script file. The page has:
   reaper times it out; its slot stays held until then. A late success that
   arrives while the job is still requeued is applied instead of discarded.
   **Clean done jobs** deletes all succeeded, failed and canceled jobs; queued
-  and active jobs are kept. **Cancel all** in the same toolbar requests
-  cancellation for every assigned or running job, notifies their runners, and
-  leaves queued jobs untouched.
+  and active jobs are kept. **Cancel all** in the same toolbar cancels every
+  queued, assigned or running job: queued jobs are deleted with the same
+  account-restoration rule as a single cancel, while active jobs are marked
+  `cancel_requested` and their runners notified.
 - **Job detail:** state, runner, attempt, finish-acc flag, error and the events
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
@@ -369,7 +370,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
 | `POST /api/v3/queue/resume` | Resume assignment |
 | `GET /api/v3/jobs` | Paginated jobs with `items` and `total`; `limit`, `offset`, `state`, `q` |
-| `POST /api/v3/jobs/cancel-running` | Request cancellation of every assigned or running job (queued jobs are kept); notifies their runners and returns `{canceled}` |
+| `POST /api/v3/jobs/cancel-all` | Cancel every queued, assigned or running job (queued jobs are deleted and their never-attempted copied accounts restored; active jobs wait for their runner); returns `{canceled}` |
 | `POST /api/v3/jobs/clean-done` | Delete succeeded, failed and canceled jobs (queued and active kept); returns `{cleaned}` |
 | `GET /api/v3/jobs/{id}` | One job |
 | `GET /api/v3/jobs/{id}/events` | Its events |

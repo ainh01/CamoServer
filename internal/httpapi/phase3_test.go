@@ -671,7 +671,7 @@ func TestPhase3RetryCancelDelete(t *testing.T) {
 	}
 }
 
-func TestPhase3CancelRunningJobs(t *testing.T) {
+func TestPhase3CancelAllJobs(t *testing.T) {
 	env := newPhase3(t)
 	if code, body := p3Create(t, env, "u1:p1:cookie_one\nu2:p2:cookie_two\nu3:p3:cookie_three", 2); code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
@@ -682,12 +682,14 @@ func TestPhase3CancelRunningJobs(t *testing.T) {
 	if first.Type != "job.assign" || second.Type != "job.assign" || first.JobID == second.JobID {
 		t.Fatalf("expected two different assignments: %#v %#v", first, second)
 	}
-	if queued := p3Queued(t, env); len(queued) != 1 {
+	queued := p3Queued(t, env)
+	if len(queued) != 1 {
 		t.Fatalf("expected one queued job: %#v", queued)
 	}
-	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil)
-	if code != http.StatusOK || !strings.Contains(body, `"canceled":2`) {
-		t.Fatalf("cancel running: %d %s", code, body)
+	queuedID := queued[0]["id"].(string)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-all", nil)
+	if code != http.StatusOK || !strings.Contains(body, `"canceled":3`) {
+		t.Fatalf("cancel all: %d %s", code, body)
 	}
 	notified := map[uuid.UUID]bool{}
 	for i := 0; i < 2; i++ {
@@ -706,11 +708,14 @@ func TestPhase3CancelRunningJobs(t *testing.T) {
 			t.Fatalf("job %s did not record cancel request: %#v", msg.JobID, job)
 		}
 	}
-	if queued := p3Queued(t, env); len(queued) != 1 {
-		t.Fatalf("cancel running must leave queued jobs alone: %#v", queued)
+	if code, _ := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+queuedID, nil); code != http.StatusNotFound {
+		t.Fatalf("cancel all should delete the queued job: %d", code)
 	}
-	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil); code != http.StatusOK || !strings.Contains(body, `"canceled":2`) {
-		t.Fatalf("second cancel running: %d %s", code, body)
+	if queued := p3Queued(t, env); len(queued) != 0 {
+		t.Fatalf("cancel all left queued jobs: %#v", queued)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-all", nil); code != http.StatusOK || !strings.Contains(body, `"canceled":2`) {
+		t.Fatalf("second cancel all: %d %s", code, body)
 	}
 	for i := 0; i < 2; i++ {
 		if cancelMsg := readEnvelope(t, conn); cancelMsg.Type != "job.cancel" {
@@ -722,9 +727,9 @@ func TestPhase3CancelRunningJobs(t *testing.T) {
 			t.Fatalf("cancel confirmation: %#v", ack)
 		}
 	}
-	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-running", nil)
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-all", nil)
 	if code != http.StatusOK || !strings.Contains(body, `"canceled":0`) {
-		t.Fatalf("cancel running with only queued jobs: %d %s", code, body)
+		t.Fatalf("cancel all with no active jobs: %d %s", code, body)
 	}
 }
 
@@ -765,6 +770,18 @@ func TestPhase3QueuedCancelRestoresConsistent(t *testing.T) {
 	}
 	if queued = p3Queued(t, env); len(queued) != 1 || queued[0]["id"].(string) == jobID {
 		t.Fatalf("expected a fresh job for the restored account: %#v", queued)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/cancel-all", nil); code != http.StatusOK || !strings.Contains(body, `"canceled":1`) {
+		t.Fatalf("cancel all queued copied job: %d %s", code, body)
+	}
+	if queued = p3Queued(t, env); len(queued) != 0 {
+		t.Fatalf("cancel all should delete the queued copied job: %#v", queued)
+	}
+	if err := env.store.DB.QueryRow(context.Background(), `SELECT state,deleted_at FROM roblox_accounts WHERE id=$1`, accountID).Scan(&state, &deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if state != "persistent" || deletedAt != nil {
+		t.Fatalf("cancel all should restore the consistent account: state=%s deleted_at=%v", state, deletedAt)
 	}
 }
 
