@@ -72,7 +72,9 @@ One more button in the tab bar, one page, one script file. The page has:
   reaper times it out; its slot stays held until then. A late success that
   arrives while the job is still requeued is applied instead of discarded.
   **Clean done jobs** deletes all succeeded, failed and canceled jobs; queued
-  and active jobs are kept.
+  and active jobs are kept. **Cancel all** in the same toolbar requests
+  cancellation for every assigned or running job, notifies their runners, and
+  leaves queued jobs untouched.
 - **Job detail:** state, runner, attempt, finish-acc flag, error and the events
   of one job. The server records assignment, acknowledgement, lease expiration
   and result events itself, so a job is never blank even when the runner sends
@@ -94,10 +96,7 @@ One more button in the tab bar, one page, one script file. The page has:
   revision. The stored name is authoritative: a reconnect keeps it unless
   `runner.hello` sends `name_changed: true`, and `runner.welcome` returns the
   confirmed snapshot and name so the machine adopts them. The legacy
-  `PUT /api/v3/runners/{id}` remains an atomic direct edit. The Master Board
-  Runner Phase 3 card has **Cancel all**, which requests cancellation for every
-  assigned or running Phase 3 job, notifies their runners, and leaves queued
-  jobs untouched.
+  `PUT /api/v3/runners/{id}` remains an atomic direct edit.
 - **Download:** writes the `username:password:cookie` lines of the
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the

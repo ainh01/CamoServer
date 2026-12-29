@@ -432,6 +432,23 @@
         }
     }
 
+    async function p3CancelAll() {
+        const button = $("p3-cancel-all");
+        if (!button || button.disabled) return;
+        if (!confirm("Cancel all running Phase 3 jobs?")) return;
+        button.disabled = true;
+        try {
+            const { data } = await p3Api("/jobs/cancel-running", { method: "POST" });
+            const count = Number(data && data.canceled) || 0;
+            toast(count ? `Cancel requested for ${count.toLocaleString()} running Phase 3 job${count === 1 ? "" : "s"}.` : "No running Phase 3 jobs.");
+            await p3Load();
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     async function p3Export() {
         const button = $("p3-export");
         if (button.disabled) return;
@@ -465,6 +482,7 @@
     $("p3-pause").addEventListener("click", p3ToggleQueue);
     $("p3-export").addEventListener("click", p3Export);
     $("p3-clean").addEventListener("click", p3Clean);
+    $("p3-cancel-all").addEventListener("click", p3CancelAll);
     $("p3-page-prev").addEventListener("click", () => {
         if (p3.page <= 0) return;
         p3.page--;
