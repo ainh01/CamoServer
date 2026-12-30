@@ -212,9 +212,9 @@ ticks or concurrent server requests cannot duplicate work:
   deleted_at IS NULL`) plus active copied Phase 3 jobs
   (`state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).
   Only when that total is below the threshold does the server copy consistent
-  accounts for the shortfall with `max_attempts=3`; if the live harvested count
+  accounts for the shortfall with `max_attempts=5`; if the live harvested count
   already meets or exceeds the threshold, it creates nothing. A failing job is
-  retried automatically until its third attempt, then becomes terminally
+  retried automatically until its fifth attempt, then becomes terminally
   failed. Once failed or canceled, jobs are never retried or requeued
   automatically. `0` disables this rule.
 

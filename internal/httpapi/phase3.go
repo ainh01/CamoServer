@@ -59,7 +59,7 @@ type phase3JobInput struct {
 
 func (a *phase3API) maxAttempts(in phase3JobInput) (int, bool) {
 	if in.MaxAttempts == nil {
-		return 3, true
+		return 5, true
 	}
 	if *in.MaxAttempts < 1 || *in.MaxAttempts > 100 {
 		return 0, false
