@@ -127,12 +127,17 @@ One more button in the tab bar, one page, one script file. The page has:
   sizes buying and Phase 2 registration from `phase3_target`: live non-archived
   harvested accounts, active copied Phase 3 jobs, eligible consistent Phase 2
   accounts, active jobs that will produce consistent or harvested accounts, and
-  unassigned available Google accounts all count toward the target. The server
-  buys only the remaining Google shortfall from Mailedu (capped at
-  `floor(balance / 126 VND)`) and creates only the remaining
-  `phase1_phase2_harvest` jobs, so a completed target leaves no extra bought
-  Google accounts and no unused Phase 2 accounts; failures are refilled on
-  later ticks rather than from a pre-registered buffer. While it is false, the
+  unassigned available Google accounts all count toward the target. The pipeline
+  is bounded by active Phase 3 capacity `C` (sum of worker limits of connected
+  ready Phase 3 runners): the Phase 2 buffer (eligible consistent Phase 2
+  accounts plus queued, assigned and running Phase 2 jobs) never exceeds `2C`
+  and the Phase 3 queue stays capped at `3C`, so about `5C` work waits across
+  the pipeline. The server buys only the remaining Google shortfall needed for
+  new `phase1_phase2_harvest` jobs within that `2C` buffer (capped at
+  `floor(balance / 126 VND)`) and creates only those jobs, never exceeding the
+  target, so a completed target leaves no extra bought Google accounts and no
+  unused Phase 2 accounts; failures are refilled on later ticks rather than
+  from a pre-registered buffer. While it is false, the
   server evaluates `auto_buy_below` (available Google accounts,
   `state='available'` and not archived, below threshold → buy the shortfall
   from Mailedu capped at `floor(balance / 126 VND)`) and `auto_reg_below`

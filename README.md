@@ -201,12 +201,18 @@ ticks or concurrent server requests cannot duplicate work:
   Live non-archived harvested accounts, active copied Phase 3 jobs, eligible
   consistent Phase 2 accounts, active jobs that will produce consistent or
   harvested accounts, and unassigned available Google accounts all count toward
-  the target. The server buys only the remaining Google shortfall (capped at
-  `floor(Mailedu balance / unit price)`) and creates only the remaining
-  `phase1_phase2_harvest` shortfall, so a completed target leaves no extra
-  bought Google accounts and no unused Phase 2 accounts. Failures are refilled
-  on later ticks instead of being covered by a pre-registered buffer. When this
-  is `false`, the two threshold rules below apply.
+  the target. Buying and Phase 2 registration are also bounded by the active
+  Phase 3 capacity: the Phase 2 buffer (eligible consistent Phase 2 accounts
+  plus queued, assigned and running Phase 2 jobs) never exceeds `2x` the sum of
+  worker limits of connected ready Phase 3 runners, while the Phase 3 queue is
+  already capped at `3x`, so up to about `5x` capacity waits across the
+  pipeline. The server buys only the Google shortfall needed for new Phase 2
+  jobs within that buffer (capped at `floor(Mailedu balance / unit price)`) and
+  creates only those `phase1_phase2_harvest` jobs, never exceeding the target,
+  so a completed target leaves no extra bought Google accounts and no unused
+  Phase 2 accounts. Failures are refilled on later ticks instead of being
+  covered by a pre-registered buffer. When this is `false`, the two threshold
+  rules below apply.
 - `auto_buy_below` — when `cost_optimized` is false and available Google
   accounts (`google_accounts` with `state='available'` and
   `deleted_at IS NULL`) are below the threshold, the server buys the shortfall

@@ -932,6 +932,142 @@ func TestMasterboardCostOptimizedFailureReplacement(t *testing.T) {
 	}
 }
 
+func TestMasterboardCostOptimizedPhase2Buffer(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettingsMode(t, env, 0, 0, 20, true)
+	if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.runners SET state='maintenance' WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	insertProxy(t, env)
+	client, fake := newFakeMailedu(t, 100000, []string{
+		"p1@example.com|pw1|https://mail.google.com",
+		"p2@example.com|pw2|https://mail.google.com",
+		"p3@example.com|pw3|https://mail.google.com",
+		"p4@example.com|pw4|https://mail.google.com",
+	})
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("maintenance runner must not buy: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("maintenance runner must not create jobs: created=%d err=%v", n, err)
+	}
+	if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.runners SET state='ready',slot_limit=2 WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	type workJob struct {
+		jobID, googleID uuid.UUID
+	}
+	readQueuedJobs := func() []workJob {
+		t.Helper()
+		rows, err := env.main.DB.Query(ctx, `SELECT id,google_account_id FROM jobs WHERE type='phase1_phase2_harvest' AND state='queued' ORDER BY created_at,id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var jobs []workJob
+		for rows.Next() {
+			var job workJob
+			if err := rows.Scan(&job.jobID, &job.googleID); err != nil {
+				t.Fatal(err)
+			}
+			jobs = append(jobs, job)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return jobs
+	}
+	finishPhase2 := func(jobs []workJob) {
+		t.Helper()
+		for i, job := range jobs {
+			insertRoblox(t, env, fmt.Sprintf("buffer_%s_%d", job.jobID.String()[:8], i), fmt.Sprintf("buffer_cookie_%s_%d", job.jobID.String()[:8], i), "persistent", false)
+			if _, err := env.main.DB.Exec(ctx, `UPDATE jobs SET state='succeeded',finished_at=now() WHERE id=$1`, job.jobID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.main.DB.Exec(ctx, `UPDATE google_accounts SET state='used' WHERE id=$1`, job.googleID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	setFakeEntries := func(entries ...string) {
+		fake.mu.Lock()
+		fake.entries = entries
+		fake.mu.Unlock()
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 4 {
+		t.Fatalf("first fill bought=%d err=%v, want 4 (2x capacity)", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 4 {
+		t.Fatalf("first fill created=%d err=%v, want 4", n, err)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("full Phase 2 buffer must not buy: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("full Phase 2 buffer must not create jobs: created=%d err=%v", n, err)
+	}
+	finishPhase2(readQueuedJobs())
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 4 {
+		t.Fatalf("copy into Phase 3 queue copied=%d err=%v, want 4", copied, err)
+	}
+	setFakeEntries(
+		"p5@example.com|pw5|https://mail.google.com",
+		"p6@example.com|pw6|https://mail.google.com",
+		"p7@example.com|pw7|https://mail.google.com",
+		"p8@example.com|pw8|https://mail.google.com",
+	)
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 4 {
+		t.Fatalf("second fill bought=%d err=%v, want 4", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 4 {
+		t.Fatalf("second fill created=%d err=%v, want 4", n, err)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("second full Phase 2 buffer bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("second full Phase 2 buffer created=%d err=%v", n, err)
+	}
+	finishPhase2(readQueuedJobs())
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 2 {
+		t.Fatalf("Phase 3 queue cap should limit copy to 2, got copied=%d err=%v", copied, err)
+	}
+	setFakeEntries(
+		"p9@example.com|pw9|https://mail.google.com",
+		"p10@example.com|pw10|https://mail.google.com",
+	)
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 2 {
+		t.Fatalf("third fill bought=%d err=%v, want 2", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 2 {
+		t.Fatalf("third fill created=%d err=%v, want 2", n, err)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("5x pipeline full must not buy: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("5x pipeline full must not create jobs: created=%d err=%v", n, err)
+	}
+	_, buyCalls, amounts, _ := fake.snapshot()
+	if buyCalls != 3 || len(amounts) != 3 || amounts[0] != 4 || amounts[1] != 4 || amounts[2] != 2 {
+		t.Fatalf("unexpected purchases: buy=%d amounts=%v", buyCalls, amounts)
+	}
+	var active3, persistent, active2 int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state='queued'`).Scan(&active3); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL`).Scan(&persistent); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state='queued' AND type='phase1_phase2_harvest'`).Scan(&active2); err != nil {
+		t.Fatal(err)
+	}
+	if active3 != 6 || persistent != 2 || active2 != 2 {
+		t.Fatalf("unexpected 5x pipeline: phase3=%d phase2_persistent=%d phase2_jobs=%d", active3, persistent, active2)
+	}
+}
+
 func TestMasterboardPauseWaitsForInFlightAutomation(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()

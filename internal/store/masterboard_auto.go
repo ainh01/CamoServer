@@ -21,17 +21,45 @@ func automationPaused(ctx context.Context, tx pgx.Tx) (bool, error) {
 	return paused, err
 }
 
-func costPipelineTx(ctx context.Context, tx pgx.Tx) (supply, freeGoogle int, err error) {
+const phase2BufferFactor = 2
+
+func phase3RunnerCapacityTx(ctx context.Context, tx pgx.Tx) (int, error) {
+	var capacity int
+	err := tx.QueryRow(ctx, `SELECT COALESCE(sum(slot_limit),0) FROM phase3.runners WHERE connected AND state='ready'`).Scan(&capacity)
+	return capacity, err
+}
+
+func costPipelineTx(ctx context.Context, tx pgx.Tx) (supply, phase2Stock, freeGoogle int, err error) {
+	var harvested, activePhase3, eligiblePersistent, activePhase2, activeHarvest int
 	err = tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL)
-		+ (SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL)
-		+ (SELECT count(*) FROM roblox_accounts r WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>''
+		(SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL),
+		(SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL),
+		(SELECT count(*) FROM roblox_accounts r WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>''
 			AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
-			AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.cookie_hash=encode(sha256(convert_to(r.cookie,'UTF8')),'hex')))
-		+ (SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type IN ('phase1_phase2_harvest','phase1_phase2','phase2','phase1_phase2_phase3_harvest')),
+			AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.cookie_hash=encode(sha256(convert_to(r.cookie,'UTF8')),'hex'))),
+		(SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type IN ('phase1_phase2_harvest','phase1_phase2','phase2')),
+		(SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type='phase1_phase2_phase3_harvest'),
 		(SELECT count(*) FROM google_accounts g WHERE g.state='available' AND g.deleted_at IS NULL
-			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.google_account_id=g.id AND j.state IN ('queued','assigned','running')))`).Scan(&supply, &freeGoogle)
-	return supply, freeGoogle, err
+			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.google_account_id=g.id AND j.state IN ('queued','assigned','running')))`).Scan(&harvested, &activePhase3, &eligiblePersistent, &activePhase2, &activeHarvest, &freeGoogle)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return harvested + activePhase3 + eligiblePersistent + activePhase2 + activeHarvest, eligiblePersistent + activePhase2, freeGoogle, nil
+}
+
+func costPipelineNewJobs(target, capacity, supply, phase2Stock int) int {
+	need := target - supply
+	if need <= 0 {
+		return 0
+	}
+	room := capacity*phase2BufferFactor - phase2Stock
+	if room <= 0 {
+		return 0
+	}
+	if need > room {
+		need = room
+	}
+	return need
 }
 
 func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int, error) {
@@ -70,11 +98,15 @@ func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int,
 	}
 	var shortfall int
 	if costOptimized {
-		supply, freeGoogle, err := costPipelineTx(ctx, tx)
+		supply, phase2Stock, freeGoogle, err := costPipelineTx(ctx, tx)
 		if err != nil {
 			return 0, err
 		}
-		shortfall = target - supply - freeGoogle
+		capacity, err := phase3RunnerCapacityTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		shortfall = costPipelineNewJobs(target, capacity, supply, phase2Stock) - freeGoogle
 	} else {
 		var available int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM google_accounts WHERE state='available' AND deleted_at IS NULL`).Scan(&available); err != nil {
@@ -176,11 +208,15 @@ func (s *Store) AutoRegisterPersistent(ctx context.Context) (int, error) {
 	}
 	var shortfall int
 	if costOptimized {
-		supply, _, err := costPipelineTx(ctx, tx)
+		supply, phase2Stock, _, err := costPipelineTx(ctx, tx)
 		if err != nil {
 			return 0, err
 		}
-		shortfall = target - supply
+		capacity, err := phase3RunnerCapacityTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		shortfall = costPipelineNewJobs(target, capacity, supply, phase2Stock)
 	} else {
 		var persistent, inflight int
 		if err := tx.QueryRow(ctx, `SELECT
