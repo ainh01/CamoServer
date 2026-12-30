@@ -159,7 +159,7 @@ everyday workflow without using the API directly:
   runner lists and the three automation thresholds. Runner rows show only the
   name, a round connected light, ready/maintenance, proxy count and **Edit**,
   sorted ready before maintenance, connected before disconnected, then by name.
-  The server evaluates these thresholds every 15 seconds; setting a threshold
+  The server evaluates these thresholds every 5 seconds; setting a threshold
   to 0 disables that rule. While Master Board is visible, the browser refreshes
   money every 10s (and re-fetches Google mail if the balance changed), Google
   mail every 5s, and Acc Phase 2 and Acc phase 3 every 2s.
@@ -192,9 +192,11 @@ required.
 
 ### Master Board automation
 
-The server evaluates the Master Board settings every 15 seconds, each
+The server evaluates the Master Board settings every 5 seconds, each
 rule in its own transaction with its own transaction advisory lock, so repeated
-ticks or concurrent server requests cannot duplicate work:
+ticks or concurrent server requests cannot duplicate work. Each pass moves
+eligible Phase 2 accounts into Phase 3 before calculating the Google and Phase
+2 shortfalls, freeing buffer room for replenishment in the same pass:
 
 - `cost_optimized` (default `true`) — ignores `auto_buy_below` and
   `auto_reg_below` and sizes the whole pipeline from `phase3_target` instead.
@@ -590,8 +592,12 @@ capacity does not lease another automatic job, so runners keep similar active
 loads.
 
 A runner leases work only after it has registered and is connected, while
-`active_slots < slot_limit`. A runner reports its configured maximum concurrent
-jobs (default 50, adjustable up to 1000) and
+`active_slots < slot_limit`. When a runner asks for work and receives
+`runner.idle`, the server remembers that outstanding request and checks it
+every 500 ms; a newly queued job is then sent immediately as `job.assign`
+without waiting for another `runner.ready`. Each idle request receives at most
+one job, so runners still control how much work they accept. A runner reports
+its configured maximum concurrent jobs (default 50, adjustable up to 1000) and
 paces itself by live CPU and RAM, so every connected runner is eligible for
 every job type; the old `headful` / `virtual_display` capability gating was
 removed. Runner browsers are headless by default; the runner's Headful checkbox
@@ -633,7 +639,7 @@ Runner-to-server messages:
 | Type | Payload | Effect |
 |---|---|---|
 | `runner.hello` | `name`, `os`, `app_version`, `slot_limit`, `capabilities`, optional `name_changed` | Registers or updates the runner; the saved name is kept unless `name_changed` is true; server replies `runner.welcome` with the stored `name` |
-| `runner.ready` | none | Requests work; server replies `job.assign` or `runner.idle` |
+| `runner.ready` | none | Requests work; server replies `job.assign` or `runner.idle`; after an idle reply, new work may arrive asynchronously as `job.assign` |
 | `runner.heartbeat` | `cpu_percent`, `memory_percent` | Updates runner usage and extends the active lease; replies `runner.heartbeat_ack` |
 | `job.ack` | none | Moves an assigned attempt to `running` |
 | `job.event` / `job.progress` | `level`, `phase`, `message`, `data` | Stores a job event |

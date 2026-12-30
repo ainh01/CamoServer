@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"camoucat.local/server/internal/phase3"
@@ -19,6 +20,9 @@ type Service struct {
 	Store    Store
 	Hub      *Hub
 	Upgrader websocket.Upgrader
+
+	mu      sync.Mutex
+	waiting map[uuid.UUID]chan []byte
 }
 
 type Store interface {
@@ -72,7 +76,70 @@ func (s *Service) SendConfigApply(op phase3.RunnerConfigOperation) bool {
 }
 
 func NewService(s Store, h *Hub) *Service {
-	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}}
+	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}, waiting: map[uuid.UUID]chan []byte{}}
+}
+
+func (s *Service) setWaiting(id uuid.UUID, out chan []byte, waiting bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if waiting {
+		s.waiting[id] = out
+	} else if out == nil || s.waiting[id] == out {
+		delete(s.waiting, id)
+	}
+}
+
+func (s *Service) isWaiting(id uuid.UUID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.waiting[id]
+	return ok
+}
+
+func (s *Service) sendAssignment(id uuid.UUID, messageID string, assignment store.Assignment) bool {
+	payload, _ := json.Marshal(map[string]any{"job": assignment.Job, "work": assignment.Payload})
+	return s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "job.assign", MessageID: messageID, JobID: assignment.Job.ID, AttemptID: assignment.AttemptID, Payload: payload}) == nil
+}
+
+func (s *Service) Dispatch(ctx context.Context) error {
+	var errs []error
+	for _, id := range s.Hub.IDs() {
+		if !s.isWaiting(id) {
+			continue
+		}
+		for s.isWaiting(id) {
+			assignment, err := s.Store.Lease(ctx, id)
+			if errors.Is(err, store.ErrNoJob) {
+				break
+			}
+			if err != nil {
+				errs = append(errs, fmt.Errorf("dispatch to runner %s: %w", id, err))
+				break
+			}
+			s.setWaiting(id, nil, false)
+			if !s.sendAssignment(id, uuid.NewString(), assignment) {
+				errs = append(errs, fmt.Errorf("dispatch to runner %s: runner unavailable", id))
+				break
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Service) RunDispatcher(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			_ = s.Dispatch(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func text(v any) []byte {
@@ -130,6 +197,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.Store.RunnerDisconnected(context.Background(), id)
 	}
 	defer func() {
+		s.setWaiting(id, out, false)
 		if s.Hub.Remove(id, out) {
 			s.Store.RunnerDisconnected(context.Background(), id)
 		}
@@ -149,6 +217,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch msg.Type {
 		case "runner.hello":
+			s.setWaiting(id, out, false)
 			var p runnerHello
 			if json.Unmarshal(msg.Payload, &p) != nil {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
@@ -296,8 +365,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, errorMessage(msg.MessageID, "snapshot acknowledgement required"))
 				continue
 			}
+			s.setWaiting(id, out, false)
 			assignment, err := s.Store.Lease(r.Context(), id)
 			if errors.Is(err, store.ErrNoJob) {
+				s.setWaiting(id, out, true)
 				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.idle", MessageID: msg.MessageID})
 				continue
 			}
@@ -305,8 +376,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, errorMessage(msg.MessageID, err.Error()))
 				continue
 			}
-			payload, _ := json.Marshal(map[string]any{"job": assignment.Job, "work": assignment.Payload})
-			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "job.assign", MessageID: msg.MessageID, JobID: assignment.Job.ID, AttemptID: assignment.AttemptID, Payload: payload})
+			_ = s.sendAssignment(id, msg.MessageID, assignment)
 		case "runner.heartbeat":
 			var p heartbeat
 			if json.Unmarshal(msg.Payload, &p) != nil {

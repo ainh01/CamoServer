@@ -1,6 +1,7 @@
 package runnerhub
 
 import (
+	"sort"
 	"sync"
 
 	"github.com/google/uuid"
@@ -59,4 +60,15 @@ func (h *Hub) Online(id uuid.UUID) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.connections[id] != nil
+}
+
+func (h *Hub) IDs() []uuid.UUID {
+	h.mu.Lock()
+	ids := make([]uuid.UUID, 0, len(h.connections))
+	for id := range h.connections {
+		ids = append(ids, id)
+	}
+	h.mu.Unlock()
+	sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
+	return ids
 }

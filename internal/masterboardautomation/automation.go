@@ -22,7 +22,7 @@ type Engine struct {
 }
 
 func New(st *store.Store, p3 *phase3.Store) *Engine {
-	return &Engine{Store: st, Phase3: p3, Mailedu: mailedu.New(), Interval: 15 * time.Second}
+	return &Engine{Store: st, Phase3: p3, Mailedu: mailedu.New(), Interval: 5 * time.Second}
 }
 
 func (e *Engine) logf(format string, args ...any) {
@@ -36,7 +36,7 @@ func (e *Engine) logf(format string, args ...any) {
 func (e *Engine) Run(ctx context.Context) {
 	interval := e.Interval
 	if interval <= 0 {
-		interval = 15 * time.Second
+		interval = 5 * time.Second
 	}
 	run := func() {
 		if err := e.RunOnce(ctx); err != nil {
@@ -62,6 +62,13 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 	}
 	defer e.mu.Unlock()
 
+	queued, err := e.Phase3.EnsureHarvestedTarget(ctx)
+	if err != nil {
+		e.logf("phase3-target: %v", err)
+	} else if queued > 0 {
+		e.logf("phase3-target: created %d Phase 3 job(s)", queued)
+	}
+
 	bought, err := e.Store.AutoBuyGoogle(ctx, e.Mailedu)
 	if err != nil {
 		e.logf("auto-buy: %v", err)
@@ -74,13 +81,6 @@ func (e *Engine) RunOnce(ctx context.Context) error {
 		e.logf("auto-reg: %v", err)
 	} else if registered > 0 {
 		e.logf("auto-reg: created %d Phase 2 job(s)", registered)
-	}
-
-	queued, err := e.Phase3.EnsureHarvestedTarget(ctx)
-	if err != nil {
-		e.logf("phase3-target: %v", err)
-	} else if queued > 0 {
-		e.logf("phase3-target: created %d Phase 3 job(s)", queued)
 	}
 	return nil
 }

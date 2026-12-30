@@ -1068,6 +1068,44 @@ func TestMasterboardCostOptimizedPhase2Buffer(t *testing.T) {
 	}
 }
 
+func TestMasterboardAutomationDrainsPhase2BeforeBuying(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettingsMode(t, env, 0, 0, 20, true)
+	if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.runners SET state='ready',slot_limit=2 WHERE name='capacity-runner'`); err != nil {
+		t.Fatal(err)
+	}
+	insertProxy(t, env)
+	for i := 0; i < 4; i++ {
+		insertRoblox(t, env, fmt.Sprintf("ready-%d", i), fmt.Sprintf("ready-cookie-%d", i), "persistent", false)
+	}
+	client, fake := newFakeMailedu(t, 100000, []string{
+		"next1@example.com|pw1|https://mail.google.com",
+		"next2@example.com|pw2|https://mail.google.com",
+		"next3@example.com|pw3|https://mail.google.com",
+		"next4@example.com|pw4|https://mail.google.com",
+	})
+	engine := masterboardautomation.New(env.main, env.store)
+	engine.Mailedu = client
+	if err := engine.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, buyCalls, amounts, _ := fake.snapshot()
+	if buyCalls != 1 || len(amounts) != 1 || amounts[0] != 4 {
+		t.Fatalf("automation must refill buffer freed earlier in the same pass: buy=%d amounts=%v", buyCalls, amounts)
+	}
+	var phase3Jobs, phase2Jobs int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM phase3.jobs WHERE state='queued'`).Scan(&phase3Jobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE type='phase1_phase2_harvest' AND state='queued'`).Scan(&phase2Jobs); err != nil {
+		t.Fatal(err)
+	}
+	if phase3Jobs != 4 || phase2Jobs != 4 {
+		t.Fatalf("unexpected pipeline after one pass: phase3=%d phase2=%d", phase3Jobs, phase2Jobs)
+	}
+}
+
 func TestMasterboardPauseWaitsForInFlightAutomation(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()

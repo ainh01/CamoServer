@@ -28,6 +28,7 @@ func main() {
 	defer st.Close()
 	runners := runnerhub.New()
 	websocketAPI := runnerhub.NewService(st, runners)
+	go websocketAPI.RunDispatcher(ctx, 500*time.Millisecond)
 	handler := httpapi.New(st, runners, websocketAPI)
 	phase3Store, err := phase3.NewStore(st.DB)
 	if err != nil {
