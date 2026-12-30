@@ -100,7 +100,12 @@ func (f *fakeMaileduState) snapshot() (profileCalls, buyCalls int, amounts []int
 
 func setMasterboardSettings(t *testing.T, env p3Env, buy, reg, target int) {
 	t.Helper()
-	if _, err := env.main.DB.Exec(context.Background(), `UPDATE masterboard_settings SET auto_buy_below=$1, auto_reg_below=$2, phase3_target=$3, updated_at=now() WHERE id=true`, buy, reg, target); err != nil {
+	setMasterboardSettingsMode(t, env, buy, reg, target, false)
+}
+
+func setMasterboardSettingsMode(t *testing.T, env p3Env, buy, reg, target int, costOptimized bool) {
+	t.Helper()
+	if _, err := env.main.DB.Exec(context.Background(), `UPDATE masterboard_settings SET auto_buy_below=$1, auto_reg_below=$2, phase3_target=$3, cost_optimized=$4, updated_at=now() WHERE id=true`, buy, reg, target, costOptimized); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -715,12 +720,13 @@ func TestMasterboardPhase3TargetConcurrentShortfall(t *testing.T) {
 func TestMasterboardSettingsValidation(t *testing.T) {
 	env := newPhase3(t)
 	code, initial := p3Request(t, "GET", env.mainURL+"/api/v1/masterboard/settings", nil)
-	if code != http.StatusOK {
+	if code != http.StatusOK || !strings.Contains(initial, `"cost_optimized":true`) {
 		t.Fatalf("get settings status=%d body=%s", code, initial)
 	}
 	for name, payload := range map[string]map[string]any{
 		"missing field": {"auto_buy_below": 1, "auto_reg_below": 2},
-		"negative":      {"auto_buy_below": 1, "auto_reg_below": 2, "phase3_target": -1},
+		"missing cost":  {"auto_buy_below": 1, "auto_reg_below": 2, "phase3_target": 3},
+		"negative":      {"auto_buy_below": 1, "auto_reg_below": 2, "phase3_target": -1, "cost_optimized": false},
 	} {
 		code, body := p3Request(t, "PUT", env.mainURL+"/api/v1/masterboard/settings", payload)
 		if code != http.StatusBadRequest || !strings.Contains(body, "invalid_settings") {
@@ -736,6 +742,7 @@ func TestMasterboardSettingsValidation(t *testing.T) {
 		"auto_buy_below": 4,
 		"auto_reg_below": 0,
 		"phase3_target":  6,
+		"cost_optimized": false,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("valid update status=%d body=%s", code, body)
@@ -744,12 +751,184 @@ func TestMasterboardSettingsValidation(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &settings); err != nil {
 		t.Fatal(err)
 	}
-	if settings["auto_buy_below"].(float64) != 4 || settings["auto_reg_below"].(float64) != 0 || settings["phase3_target"].(float64) != 6 {
+	if settings["auto_buy_below"].(float64) != 4 || settings["auto_reg_below"].(float64) != 0 || settings["phase3_target"].(float64) != 6 || settings["cost_optimized"].(bool) {
 		t.Fatalf("unexpected saved settings: %#v", settings)
 	}
 	code, saved := p3Request(t, "GET", env.mainURL+"/api/v1/masterboard/settings", nil)
 	if code != http.StatusOK || saved != body {
 		t.Fatalf("get after update status=%d body=%s want=%s", code, saved, body)
+	}
+}
+
+func TestMasterboardCostOptimizedBuyAndRegister(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettingsMode(t, env, 50, 50, 3, true)
+	insertGoogleAvailable(t, env, "seed@example.com")
+	insertProxy(t, env)
+	client, fake := newFakeMailedu(t, 10000, []string{
+		"buy1@example.com|pw1|https://mail.google.com",
+		"buy2@example.com|pw2|https://mail.google.com",
+		"buy3@example.com|pw3|https://mail.google.com",
+	})
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 2 {
+		t.Fatalf("cost-optimized auto-buy bought=%d err=%v, want 2", n, err)
+	}
+	_, buyCalls, amounts, _ := fake.snapshot()
+	if buyCalls != 1 || len(amounts) != 1 || amounts[0] != 2 {
+		t.Fatalf("unexpected Mailedu calls: buy=%d amounts=%v", buyCalls, amounts)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("covered target should not buy again: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 3 {
+		t.Fatalf("cost-optimized auto-reg created=%d err=%v, want 3", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("covered target should not create more jobs: created=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("active Phase 2 jobs cover the target: bought=%d err=%v", n, err)
+	}
+	var jobs, freeGoogle int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE type='phase1_phase2_harvest' AND state='queued'`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM google_accounts g WHERE g.state='available' AND g.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.google_account_id=g.id AND j.state IN ('queued','assigned','running'))`).Scan(&freeGoogle); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 3 || freeGoogle != 0 {
+		t.Fatalf("unexpected cost pipeline stock: jobs=%d free_google=%d", jobs, freeGoogle)
+	}
+}
+
+func TestMasterboardCostOptimizedFailureReplacement(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	setMasterboardSettingsMode(t, env, 0, 0, 2, true)
+	insertProxy(t, env)
+	client, fake := newFakeMailedu(t, 10000, []string{
+		"mail1@example.com|pw1|https://mail.google.com",
+		"mail2@example.com|pw2|https://mail.google.com",
+	})
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 2 {
+		t.Fatalf("initial auto-buy bought=%d err=%v, want 2", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 2 {
+		t.Fatalf("initial auto-reg created=%d err=%v, want 2", n, err)
+	}
+	type workJob struct {
+		jobID, googleID uuid.UUID
+	}
+	readQueuedJobs := func() []workJob {
+		t.Helper()
+		rows, err := env.main.DB.Query(ctx, `SELECT id,google_account_id FROM jobs WHERE type='phase1_phase2_harvest' AND state='queued' ORDER BY created_at,id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var jobs []workJob
+		for rows.Next() {
+			var job workJob
+			if err := rows.Scan(&job.jobID, &job.googleID); err != nil {
+				t.Fatal(err)
+			}
+			jobs = append(jobs, job)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return jobs
+	}
+	finishPhase2 := func(jobs []workJob) {
+		t.Helper()
+		for i, job := range jobs {
+			insertRoblox(t, env, fmt.Sprintf("persistent_%s_%d", job.jobID.String()[:8], i), fmt.Sprintf("cookie_%s_%d", job.jobID.String()[:8], i), "persistent", false)
+			if _, err := env.main.DB.Exec(ctx, `UPDATE jobs SET state='succeeded',finished_at=now() WHERE id=$1`, job.jobID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.main.DB.Exec(ctx, `UPDATE google_accounts SET state='used' WHERE id=$1`, job.googleID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	finishPhase2(readQueuedJobs())
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("persistent supply should cover target: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("persistent supply should not create jobs: created=%d err=%v", n, err)
+	}
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 2 {
+		t.Fatalf("copied=%d err=%v, want 2", copied, err)
+	}
+	var failedID uuid.UUID
+	if err := env.main.DB.QueryRow(ctx, `SELECT id FROM phase3.jobs WHERE state='queued' ORDER BY created_at,id LIMIT 1`).Scan(&failedID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.jobs SET state='failed',active_attempt_id=NULL,lease_expires_at=NULL,finished_at=now(),error_code='test_failed' WHERE id=$1`, failedID); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	fake.entries = []string{"mail3@example.com|pw3|https://mail.google.com"}
+	fake.mu.Unlock()
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 1 {
+		t.Fatalf("failed Phase 3 job should buy one replacement: bought=%d err=%v", n, err)
+	}
+	_, buyCalls, amounts, _ := fake.snapshot()
+	if buyCalls != 2 || len(amounts) != 2 || amounts[0] != 2 || amounts[1] != 1 {
+		t.Fatalf("unexpected replacement purchase calls: buy=%d amounts=%v", buyCalls, amounts)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 1 {
+		t.Fatalf("failed Phase 3 job should create one replacement job: created=%d err=%v", n, err)
+	}
+	finishPhase2(readQueuedJobs())
+	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 1 {
+		t.Fatalf("copied=%d err=%v, want 1", copied, err)
+	}
+	rows, err := env.main.DB.Query(ctx, `SELECT id,roblox_account_id FROM phase3.jobs WHERE state='queued'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeJobs []workJob
+	for rows.Next() {
+		var job workJob
+		if err := rows.Scan(&job.jobID, &job.googleID); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		activeJobs = append(activeJobs, job)
+	}
+	rows.Close()
+	if len(activeJobs) != 2 {
+		t.Fatalf("expected 2 active Phase 3 jobs, got %d", len(activeJobs))
+	}
+	for i, job := range activeJobs {
+		if _, err := env.main.DB.Exec(ctx, `UPDATE roblox_accounts SET state='harvested',deleted_at=NULL,username=$2,password='pw',cookie=$3,updated_at=now() WHERE id=$1`, job.googleID, fmt.Sprintf("harvested_%d", i), fmt.Sprintf("harvested_cookie_%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.main.DB.Exec(ctx, `UPDATE phase3.jobs SET state='succeeded',finished_at=now() WHERE id=$1`, job.jobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := env.main.AutoBuyGoogle(ctx, client); err != nil || n != 0 {
+		t.Fatalf("completed target should not buy more: bought=%d err=%v", n, err)
+	}
+	if n, err := env.main.AutoRegisterPersistent(ctx); err != nil || n != 0 {
+		t.Fatalf("completed target should not create more jobs: created=%d err=%v", n, err)
+	}
+	var available, persistent, harvested int
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM google_accounts WHERE state='available' AND deleted_at IS NULL`).Scan(&available); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL`).Scan(&persistent); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.main.DB.QueryRow(ctx, `SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL`).Scan(&harvested); err != nil {
+		t.Fatal(err)
+	}
+	if available != 0 || persistent != 0 || harvested != 2 {
+		t.Fatalf("completed target left stock: available_google=%d persistent=%d harvested=%d", available, persistent, harvested)
 	}
 }
 

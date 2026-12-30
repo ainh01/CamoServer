@@ -86,8 +86,21 @@
         const buy = $("mb-auto-buy");
         const reg = $("mb-auto-reg");
         const target = $("mb-phase3-target");
-        if (buy && document.activeElement !== buy) buy.value = Number(settings.auto_buy_below || 0);
-        if (reg && document.activeElement !== reg) reg.value = Number(settings.auto_reg_below || 0);
+        const cost = $("mb-cost-optimized");
+        const costOn = settings.cost_optimized !== false;
+        if (cost) cost.checked = costOn;
+        if (buy) {
+            if (document.activeElement !== buy) buy.value = Number(settings.auto_buy_below || 0);
+            buy.disabled = costOn;
+            const label = buy.closest(".mb-threshold");
+            if (label) label.classList.toggle("is-disabled", costOn);
+        }
+        if (reg) {
+            if (document.activeElement !== reg) reg.value = Number(settings.auto_reg_below || 0);
+            reg.disabled = costOn;
+            const label = reg.closest(".mb-threshold");
+            if (label) label.classList.toggle("is-disabled", costOn);
+        }
         if (target && document.activeElement !== target) target.value = Number(settings.phase3_target ?? 100);
     }
 
@@ -106,6 +119,7 @@
         const buy = Number($("mb-auto-buy").value || 0);
         const reg = Number($("mb-auto-reg").value || 0);
         const target = Number($("mb-phase3-target").value || 0);
+        const cost = $("mb-cost-optimized").checked;
         if (!Number.isInteger(buy) || buy < 0 || !Number.isInteger(reg) || reg < 0 || !Number.isInteger(target) || target < 0) {
             toast("Ngưỡng phải là số nguyên không âm.", true);
             return;
@@ -114,7 +128,7 @@
         try {
             const { data } = await api("/api/v1/masterboard/settings", {
                 method: "PUT",
-                body: { auto_buy_below: buy, auto_reg_below: reg, phase3_target: target },
+                body: { auto_buy_below: buy, auto_reg_below: reg, phase3_target: target, cost_optimized: cost },
             });
             renderSettings(data || {});
         } catch (error) {
@@ -645,6 +659,7 @@
     $("mb-auto-buy").addEventListener("change", saveSettings);
     $("mb-auto-reg").addEventListener("change", saveSettings);
     $("mb-phase3-target").addEventListener("change", saveSettings);
+    $("mb-cost-optimized").addEventListener("change", saveSettings);
     $("mb-phase3-download").addEventListener("click", downloadPhase3);
     $("mb-phase3-toggle").addEventListener("click", togglePhase3);
     $("mb-runner-cancel").addEventListener("click", closeRunnerEditor);

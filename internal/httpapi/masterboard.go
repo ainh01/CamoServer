@@ -27,9 +27,10 @@ func (a *API) masterboard(route string) http.HandlerFunc {
 }
 
 type masterboardSettingsInput struct {
-	AutoBuyBelow *int `json:"auto_buy_below"`
-	AutoRegBelow *int `json:"auto_reg_below"`
-	Phase3Target *int `json:"phase3_target"`
+	AutoBuyBelow  *int  `json:"auto_buy_below"`
+	AutoRegBelow  *int  `json:"auto_reg_below"`
+	Phase3Target  *int  `json:"phase3_target"`
+	CostOptimized *bool `json:"cost_optimized"`
 }
 
 func (a *API) masterboardSettings(w http.ResponseWriter, r *http.Request) {
@@ -46,8 +47,8 @@ func (a *API) updateMasterboardSettings(w http.ResponseWriter, r *http.Request) 
 	if !decode(w, r, &in) {
 		return
 	}
-	if in.AutoBuyBelow == nil || in.AutoRegBelow == nil || in.Phase3Target == nil {
-		writeError(w, http.StatusBadRequest, "invalid_settings", "auto_buy_below, auto_reg_below and phase3_target are required")
+	if in.AutoBuyBelow == nil || in.AutoRegBelow == nil || in.Phase3Target == nil || in.CostOptimized == nil {
+		writeError(w, http.StatusBadRequest, "invalid_settings", "auto_buy_below, auto_reg_below, phase3_target and cost_optimized are required")
 		return
 	}
 	if *in.AutoBuyBelow < 0 || *in.AutoRegBelow < 0 || *in.Phase3Target < 0 {
@@ -55,9 +56,10 @@ func (a *API) updateMasterboardSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	settings, err := a.store.UpdateMasterboardSettings(r.Context(), store.MasterboardSettings{
-		AutoBuyBelow: *in.AutoBuyBelow,
-		AutoRegBelow: *in.AutoRegBelow,
-		Phase3Target: *in.Phase3Target,
+		AutoBuyBelow:  *in.AutoBuyBelow,
+		AutoRegBelow:  *in.AutoRegBelow,
+		Phase3Target:  *in.Phase3Target,
+		CostOptimized: *in.CostOptimized,
 	})
 	if err != nil {
 		storeError(w, err)

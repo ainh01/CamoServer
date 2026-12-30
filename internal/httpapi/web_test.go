@@ -172,6 +172,8 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"Tự mua ở ngưỡng:",
 		"Tự reg ở ngưỡng:",
 		"Tự reg ở ngưỡng:",
+		"Chế độ tối ưu chi phí:",
+		"id=\"mb-cost-optimized\"",
 		"state=available",
 		"state=persistent",
 		"Download lưu trữ acc harvested",

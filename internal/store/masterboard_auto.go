@@ -21,6 +21,19 @@ func automationPaused(ctx context.Context, tx pgx.Tx) (bool, error) {
 	return paused, err
 }
 
+func costPipelineTx(ctx context.Context, tx pgx.Tx) (supply, freeGoogle int, err error) {
+	err = tx.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL)
+		+ (SELECT count(*) FROM phase3.jobs WHERE state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL)
+		+ (SELECT count(*) FROM roblox_accounts r WHERE r.state='persistent' AND r.deleted_at IS NULL AND r.cookie<>''
+			AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.roblox_account_id=r.id)
+			AND NOT EXISTS (SELECT 1 FROM phase3.jobs j WHERE j.cookie_hash=encode(sha256(convert_to(r.cookie,'UTF8')),'hex')))
+		+ (SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type IN ('phase1_phase2_harvest','phase1_phase2','phase2','phase1_phase2_phase3_harvest')),
+		(SELECT count(*) FROM google_accounts g WHERE g.state='available' AND g.deleted_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.google_account_id=g.id AND j.state IN ('queued','assigned','running')))`).Scan(&supply, &freeGoogle)
+	return supply, freeGoogle, err
+}
+
 func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
@@ -34,11 +47,12 @@ func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int,
 	if !locked {
 		return 0, nil
 	}
-	var threshold int
-	if err := tx.QueryRow(ctx, `SELECT auto_buy_below FROM masterboard_settings WHERE id=true FOR SHARE`).Scan(&threshold); err != nil {
+	var threshold, target int
+	var costOptimized bool
+	if err := tx.QueryRow(ctx, `SELECT auto_buy_below,phase3_target,cost_optimized FROM masterboard_settings WHERE id=true FOR SHARE`).Scan(&threshold, &target, &costOptimized); err != nil {
 		return 0, err
 	}
-	if threshold == 0 {
+	if (costOptimized && target == 0) || (!costOptimized && threshold == 0) {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err
 		}
@@ -54,11 +68,20 @@ func (s *Store) AutoBuyGoogle(ctx context.Context, client *mailedu.Client) (int,
 		}
 		return 0, nil
 	}
-	var available int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM google_accounts WHERE state='available' AND deleted_at IS NULL`).Scan(&available); err != nil {
-		return 0, err
+	var shortfall int
+	if costOptimized {
+		supply, freeGoogle, err := costPipelineTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		shortfall = target - supply - freeGoogle
+	} else {
+		var available int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM google_accounts WHERE state='available' AND deleted_at IS NULL`).Scan(&available); err != nil {
+			return 0, err
+		}
+		shortfall = threshold - available
 	}
-	shortfall := threshold - available
 	if shortfall <= 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err
@@ -130,11 +153,12 @@ func (s *Store) AutoRegisterPersistent(ctx context.Context) (int, error) {
 	if !locked {
 		return 0, nil
 	}
-	var threshold int
-	if err := tx.QueryRow(ctx, `SELECT auto_reg_below FROM masterboard_settings WHERE id=true FOR SHARE`).Scan(&threshold); err != nil {
+	var threshold, target int
+	var costOptimized bool
+	if err := tx.QueryRow(ctx, `SELECT auto_reg_below,phase3_target,cost_optimized FROM masterboard_settings WHERE id=true FOR SHARE`).Scan(&threshold, &target, &costOptimized); err != nil {
 		return 0, err
 	}
-	if threshold == 0 {
+	if (costOptimized && target == 0) || (!costOptimized && threshold == 0) {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err
 		}
@@ -150,13 +174,22 @@ func (s *Store) AutoRegisterPersistent(ctx context.Context) (int, error) {
 		}
 		return 0, nil
 	}
-	var persistent, inflight int
-	if err := tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL),
-		(SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type IN ('phase1_phase2_harvest','phase1_phase2','phase2'))`).Scan(&persistent, &inflight); err != nil {
-		return 0, err
+	var shortfall int
+	if costOptimized {
+		supply, _, err := costPipelineTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		shortfall = target - supply
+	} else {
+		var persistent, inflight int
+		if err := tx.QueryRow(ctx, `SELECT
+			(SELECT count(*) FROM roblox_accounts WHERE state='persistent' AND deleted_at IS NULL),
+			(SELECT count(*) FROM jobs WHERE state IN ('queued','assigned','running') AND type IN ('phase1_phase2_harvest','phase1_phase2','phase2'))`).Scan(&persistent, &inflight); err != nil {
+			return 0, err
+		}
+		shortfall = threshold - persistent - inflight
 	}
-	shortfall := threshold - persistent - inflight
 	if shortfall <= 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return 0, err

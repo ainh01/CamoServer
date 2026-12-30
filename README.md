@@ -192,21 +192,34 @@ required.
 
 ### Master Board automation
 
-The server evaluates the three Master Board thresholds every 15 seconds, each
+The server evaluates the Master Board settings every 15 seconds, each
 rule in its own transaction with its own transaction advisory lock, so repeated
 ticks or concurrent server requests cannot duplicate work:
 
-- `auto_buy_below` — when available Google accounts (`google_accounts` with
-  `state='available'` and `deleted_at IS NULL`) are below the threshold, the
-  server buys the shortfall from Mailedu using the existing server key and
-  product `2341` (`126 VND` each). The purchase quantity is capped at
-  `floor(Mailedu balance / unit price)`, so it never buys more than the current
-  balance allows. `0` disables this rule.
-- `auto_reg_below` — when consistent Phase 2 accounts (`roblox_accounts` with
-  `state='persistent'` and `deleted_at IS NULL`) are below the threshold, the
-  server creates `phase1_phase2_harvest` jobs for the shortfall, subtracting
-  queued, assigned and running jobs that will produce consistent accounts. `0`
-  disables this rule.
+- `cost_optimized` (default `true`) — ignores `auto_buy_below` and
+  `auto_reg_below` and sizes the whole pipeline from `phase3_target` instead.
+  Live non-archived harvested accounts, active copied Phase 3 jobs, eligible
+  consistent Phase 2 accounts, active jobs that will produce consistent or
+  harvested accounts, and unassigned available Google accounts all count toward
+  the target. The server buys only the remaining Google shortfall (capped at
+  `floor(Mailedu balance / unit price)`) and creates only the remaining
+  `phase1_phase2_harvest` shortfall, so a completed target leaves no extra
+  bought Google accounts and no unused Phase 2 accounts. Failures are refilled
+  on later ticks instead of being covered by a pre-registered buffer. When this
+  is `false`, the two threshold rules below apply.
+- `auto_buy_below` — when `cost_optimized` is false and available Google
+  accounts (`google_accounts` with `state='available'` and
+  `deleted_at IS NULL`) are below the threshold, the server buys the shortfall
+  from Mailedu using the existing server key and product `2341` (`126 VND`
+  each). The purchase quantity is capped at `floor(Mailedu balance / unit
+  price)`, so it never buys more than the current balance allows. `0` disables
+  this rule.
+- `auto_reg_below` — when `cost_optimized` is false and consistent Phase 2
+  accounts (`roblox_accounts` with `state='persistent'` and
+  `deleted_at IS NULL`) are below the threshold, the server creates
+  `phase1_phase2_harvest` jobs for the shortfall, subtracting queued, assigned
+  and running jobs that will produce consistent accounts. `0` disables this
+  rule.
 - `phase3_target` — compares against the same live non-archived harvested count
   shown on the Acc phase 3 card (`roblox_accounts` with `state='harvested' AND
   deleted_at IS NULL`) plus active copied Phase 3 jobs
@@ -232,7 +245,7 @@ counters such as `harvested_total` and `phase2_bin`, but neither the card nor
 `phase3_target` uses the whole archive.
 
 When `phase3.queue_state.paused` is true (or that singleton row is missing),
-none of the three rules acts: no Google profile/buy call, no Phase 2 job and no
+none of the rules acts: no Google profile/buy call, no Phase 2 job and no
 Phase 3 job is created. The paused gate is checked inside each rule's
 transaction with `FOR SHARE`, so a pause cannot return while an in-flight
 automation transaction is still about to create work after the pause commit,

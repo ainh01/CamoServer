@@ -122,28 +122,39 @@ One more button in the tab bar, one page, one script file. The page has:
   consistent accounts (`roblox.persistent`). Phase 3 runner rows
   align light, ready/maintenance badge, proxy count and **Edit** in fixed
   columns.
-- **Master Board automation:** the server evaluates `auto_buy_below` (available
-  Google accounts, `state='available'` and not archived, below threshold → buy
-  the shortfall from Mailedu capped at `floor(balance / 126 VND)`), `auto_reg_below`
+- **Master Board automation:** `cost_optimized` defaults to `true`. While it
+  is true, `auto_buy_below` and `auto_reg_below` are ignored and the server
+  sizes buying and Phase 2 registration from `phase3_target`: live non-archived
+  harvested accounts, active copied Phase 3 jobs, eligible consistent Phase 2
+  accounts, active jobs that will produce consistent or harvested accounts, and
+  unassigned available Google accounts all count toward the target. The server
+  buys only the remaining Google shortfall from Mailedu (capped at
+  `floor(balance / 126 VND)`) and creates only the remaining
+  `phase1_phase2_harvest` jobs, so a completed target leaves no extra bought
+  Google accounts and no unused Phase 2 accounts; failures are refilled on
+  later ticks rather than from a pre-registered buffer. While it is false, the
+  server evaluates `auto_buy_below` (available Google accounts,
+  `state='available'` and not archived, below threshold → buy the shortfall
+  from Mailedu capped at `floor(balance / 126 VND)`) and `auto_reg_below`
   (persistent Phase 2 accounts, `state='persistent'` and not archived, below
   threshold → create `phase1_phase2_harvest` jobs for the shortfall minus active
-  jobs that will produce consistent accounts) and `phase3_target`
-  (live non-archived harvested accounts `roblox_accounts` `state='harvested'
-  AND `deleted_at IS NULL` — the same figure as the Acc phase 3 card — plus
-  active copied Phase 3 jobs `state IN ('queued','assigned','running')` with
-  `roblox_account_id IS NOT NULL`; only when that sum is below target → copy
-  consistent accounts for the shortfall with `max_attempts=5`, never filling
-  past an already-satisfied threshold; a job is requeued on failure until its
-  fifth attempt, then becomes terminally failed, and terminal failed or
-  canceled jobs are not retried automatically, though a later deficit may copy
-  different eligible accounts).
+  jobs that will produce consistent accounts). `phase3_target` always applies
+  when non-zero: it compares live non-archived harvested accounts
+  (`roblox_accounts` `state='harvested' AND `deleted_at IS NULL` — the same
+  figure as the Acc phase 3 card) plus active copied Phase 3 jobs
+  `state IN ('queued','assigned','running')` with `roblox_account_id IS NOT
+  NULL`; only when that sum is below target does it copy consistent accounts for
+  the shortfall with `max_attempts=5`, never filling past an already-satisfied
+  threshold. A job is requeued on failure until its fifth attempt, then becomes
+  terminally failed, and terminal failed or canceled jobs are not retried
+  automatically, though a later deficit may copy different eligible accounts.
   A threshold of `0` disables that rule before any external call or job insert.
   While `phase3.queue_state.paused` is true (or that singleton row is missing)
-  none of the three rules acts, and no rule ever resumes the queue; only an
-  explicit Resume changes it. Each rule checks `paused ... FOR SHARE` inside its
-  own transaction under a distinct advisory lock, so Pause waits for an
-  in-flight rule, a completed Pause blocks subsequent automation transactions,
-  and repeated or concurrent ticks create no duplicates.
+  no rule acts, and no rule ever resumes the queue; only an explicit Resume
+  changes it. Each rule checks `paused ... FOR SHARE` inside its own transaction
+  under a distinct advisory lock, so Pause waits for an in-flight rule, a
+  completed Pause blocks subsequent automation transactions, and repeated or
+  concurrent ticks create no duplicates.
 
 ## 4. Data
 
@@ -398,9 +409,10 @@ The queue pause gate is server-side and does not cancel or interrupt attempts al
 - `internal/store/migrations/019_phase3_runner_state.sql`: ready/maintenance.
 - `internal/store/migrations/020_phase3_runner_workers.sql`,
   `021_phase3_runner_config_sync.sql`,
-  `022_phase3_default_attempts.sql` and `023_phase3_default_attempts_5.sql`:
-  worker limit `1-10`, revisioned live configuration sync (`config_revision`,
-  `runner_config_operations`) and `max_attempts` default 5.
+  `022_phase3_default_attempts.sql`, `023_phase3_default_attempts_5.sql` and
+  `024_masterboard_cost_optimized.sql`: worker limit `1-10`, revisioned live
+  configuration sync (`config_revision`, `runner_config_operations`),
+  `max_attempts` default 5 and the default-on `cost_optimized` setting.
 - `internal/phase3/store.go`, `internal/phase3/configsync.go`,
   `internal/phase3/events.go`: the Phase 3 store operations, revisioned
   snapshots/operations and the event broker.
