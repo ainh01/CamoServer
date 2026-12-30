@@ -1094,7 +1094,7 @@ func (s *Store) EnsureHarvestedTarget(ctx context.Context) (int, error) {
 	if shortfall > MaxImportAccounts {
 		shortfall = MaxImportAccounts
 	}
-	copied, err := copyConsistentTx(ctx, tx, 1, nil, false, shortfall)
+	copied, err := copyConsistentTx(ctx, tx, 3, nil, false, shortfall)
 	if err != nil {
 		return 0, err
 	}

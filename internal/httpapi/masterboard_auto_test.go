@@ -416,8 +416,8 @@ func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
 		t.Fatalf("expected 3 active Phase 3 jobs, got %d", len(active))
 	}
 	for id, maxAttempts := range active {
-		if maxAttempts != 1 {
-			t.Fatalf("job %s has max_attempts=%d, want 1", id, maxAttempts)
+		if maxAttempts != 3 {
+			t.Fatalf("job %s has max_attempts=%d, want 3", id, maxAttempts)
 		}
 	}
 	if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
@@ -433,7 +433,7 @@ func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
 	if reply := p3Result(t, conn, first, map[string]any{"outcome": "succeeded", "username": "harvested_one", "password": "pw_one", "roblox_cookie": cookie1}); reply.Type != "job.ack_result" {
 		t.Fatalf("success not acknowledged: %#v", reply)
 	}
-	if job := p3Job(t, env, job1ID); job["state"] != "succeeded" || job["max_attempts"].(float64) != 1 {
+	if job := p3Job(t, env, job1ID); job["state"] != "succeeded" || job["max_attempts"].(float64) != 3 {
 		t.Fatalf("unexpected completed job: %#v", job)
 	}
 	var state string
@@ -522,11 +522,31 @@ func TestMasterboardPhase3TargetDownloadAndNoRetry(t *testing.T) {
 	job2, _, _ := p3Work(t, second)
 	job2ID := second.JobID.String()
 	account2ID := job2["roblox_account_id"].(string)
-	if reply := p3Result(t, conn, second, map[string]any{"outcome": "failed", "error_code": "boom", "error_message": "registration failed"}); reply.Type != "job.ack_result" {
-		t.Fatalf("failure not acknowledged: %#v", reply)
-	}
-	if job := p3Job(t, env, job2ID); job["state"] != "failed" || job["max_attempts"].(float64) != 1 {
-		t.Fatalf("unexpected failed job: %#v", job)
+	for attempt := 1; attempt <= 3; attempt++ {
+		if reply := p3Result(t, conn, second, map[string]any{"outcome": "failed", "error_code": "boom", "error_message": "registration failed"}); reply.Type != "job.ack_result" {
+			t.Fatalf("failure not acknowledged: %#v", reply)
+		}
+		job := p3Job(t, env, job2ID)
+		if job["max_attempts"].(float64) != 3 || job["attempt_number"].(float64) != float64(attempt) {
+			t.Fatalf("unexpected failed attempt %d: %#v", attempt, job)
+		}
+		if attempt < 3 {
+			if job["state"] != "queued" {
+				t.Fatalf("failure before max attempts should requeue the job: %#v", job)
+			}
+			if copied, err := env.store.EnsureHarvestedTarget(ctx); err != nil || copied != 0 {
+				t.Fatalf("retrying job should keep its reservation, got copied=%d err=%v", copied, err)
+			}
+			second = p3Ready(t, conn)
+			if second.Type != "job.assign" || second.JobID.String() != job2ID {
+				t.Fatalf("retry should lease the same job: %#v", second)
+			}
+			p3Work(t, second)
+			continue
+		}
+		if job["state"] != "failed" {
+			t.Fatalf("unexpected failed job after max attempts: %#v", job)
+		}
 	}
 
 	var lastConsistent uuid.UUID

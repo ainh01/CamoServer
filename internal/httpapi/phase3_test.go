@@ -1356,6 +1356,27 @@ func TestPhase3CreateLimit(t *testing.T) {
 	}
 }
 
+func TestPhase3DefaultMaxAttempts(t *testing.T) {
+	env := newPhase3(t)
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{"text": "u:p:cookie_default_attempts"})
+	if code != http.StatusCreated || !strings.Contains(body, `"inserted":1`) {
+		t.Fatalf("create with default attempts: %d %s", code, body)
+	}
+	insertRoblox(t, env, "default_copy", "default_copy_cookie", "persistent", false)
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs/copy-consistent", nil); code != http.StatusCreated || !strings.Contains(body, `"copied":1`) {
+		t.Fatalf("copy with default attempts: %d %s", code, body)
+	}
+	queued := p3Queued(t, env)
+	if len(queued) != 2 {
+		t.Fatalf("expected 2 queued jobs, got %d", len(queued))
+	}
+	for _, job := range queued {
+		if job["max_attempts"].(float64) != 3 {
+			t.Fatalf("default max_attempts=%v, want 3: %#v", job["max_attempts"], job)
+		}
+	}
+}
+
 func TestPhase3QueueCapacityCap(t *testing.T) {
 	env := newPhase3(t)
 	ctx := context.Background()
