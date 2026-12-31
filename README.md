@@ -287,22 +287,25 @@ change the configuration revision.
   array of lines or a newline-separated string, including `[]` for an empty
   pool). A successful request returns `202` with the pending operation and
   snapshot. The server pushes `runner.config.apply` to a connected Admin that
-  advertises the `config_sync` capability and commits the new revision only
-  after the Admin returns `runner.config.apply_ack` with the applied proxy
-  hash and count.
+  advertises the `config_sync` capability after that connection acknowledges
+  its snapshot; if the acknowledgement has not arrived yet, the server resends
+  `runner.snapshot` and queues the apply until it does. The new revision is
+  committed only after the Admin returns `runner.config.apply_ack` with the
+  applied proxy hash and count.
 - Stale revisions return `409 revision_conflict` with `current_revision` and
   `current_snapshot`. Offline runners, an Admin without `config_sync`, and a
   runner with a pending operation return `409 runner_offline`,
   `admin_upgrade_required` and `operation_pending` respectively.
 - A NACK, disconnect, 30-second timeout or server restart fails a pending
   operation while leaving the confirmed snapshot unchanged. Reconnecting
-  runners receive the confirmed snapshot in `runner.welcome` and must
-  acknowledge it (`runner.snapshot_ack`) before requesting jobs. A
-  `runner.config.update` with the current `base_revision` also acknowledges
+  runners receive the confirmed snapshot in `runner.welcome` and acknowledge it
+  with `runner.snapshot_ack`; a queued configuration apply is released after
+  that acknowledgement. `runner.ready` never blocks on the acknowledgement, and
+  a `runner.config.update` with the current `base_revision` also acknowledges
   the snapshot, allowing an Admin to save immediately after reconnecting;
   stale revisions are still rejected. Proxy hashing uses the trimmed ordered
-  non-empty LF lines plus a
-  trailing newline, so an empty pool is valid and converges to `proxies: []`.
+  non-empty LF lines plus a trailing newline, so an empty pool is valid and
+  converges to `proxies: []`.
 - The saved name is authoritative: a reconnect keeps the confirmed name unless
   `runner.hello` explicitly sends `name_changed: true`; `runner.welcome`
   returns the snapshot and stored name. The legacy `PUT /api/v3/runners/{id}`

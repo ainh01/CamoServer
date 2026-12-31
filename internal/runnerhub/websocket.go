@@ -16,6 +16,12 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+type configConnection struct {
+	out     chan []byte
+	synced  bool
+	pending *phase3.RunnerConfigOperation
+}
+
 type Service struct {
 	Store    Store
 	Hub      *Hub
@@ -23,6 +29,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	waiting map[uuid.UUID]chan []byte
+	configs map[uuid.UUID]*configConnection
 }
 
 type Store interface {
@@ -64,6 +71,19 @@ func (s *Service) configStore() (ConfigSyncStore, bool) {
 }
 
 func (s *Service) SendConfigApply(op phase3.RunnerConfigOperation) bool {
+	s.mu.Lock()
+	conn := s.configs[op.RunnerID]
+	if conn == nil {
+		s.mu.Unlock()
+		return false
+	}
+	if !conn.synced {
+		pending := op
+		conn.pending = &pending
+		s.mu.Unlock()
+		s.sendSnapshot(op.RunnerID)
+		return true
+	}
 	payload := text(map[string]any{
 		"operation_id":  op.ID,
 		"runner_id":     op.RunnerID,
@@ -72,11 +92,63 @@ func (s *Service) SendConfigApply(op phase3.RunnerConfigOperation) bool {
 		"proxy_sha256":  op.ProxySHA256,
 	})
 	env := Envelope{Protocol: ProtocolVersion, Type: "runner.config.apply", MessageID: op.ID.String(), RunnerID: op.RunnerID, Payload: payload}
+	s.mu.Unlock()
 	return s.Hub.Send(op.RunnerID, text(env))
 }
 
+func (s *Service) sendSnapshot(id uuid.UUID) {
+	cs, ok := s.configStore()
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snap, err := cs.RunnerSnapshot(ctx, id)
+	if err != nil {
+		return
+	}
+	_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.snapshot", RunnerID: id, Payload: text(snap)})
+}
+
+func (s *Service) addConfigConnection(id uuid.UUID, out chan []byte) {
+	s.mu.Lock()
+	s.configs[id] = &configConnection{out: out}
+	s.mu.Unlock()
+}
+
+func (s *Service) removeConfigConnection(id uuid.UUID, out chan []byte) {
+	s.mu.Lock()
+	if conn := s.configs[id]; conn != nil && conn.out == out {
+		delete(s.configs, id)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) configureConnection(id uuid.UUID, out chan []byte, syncEnabled bool) {
+	s.mu.Lock()
+	conn := s.configs[id]
+	if conn != nil && conn.out == out {
+		conn.synced = !syncEnabled
+		conn.pending = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) markConfigSynced(id uuid.UUID, out chan []byte) *phase3.RunnerConfigOperation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conn := s.configs[id]
+	if conn == nil || conn.out != out {
+		return nil
+	}
+	conn.synced = true
+	pending := conn.pending
+	conn.pending = nil
+	return pending
+}
+
 func NewService(s Store, h *Hub) *Service {
-	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}, waiting: map[uuid.UUID]chan []byte{}}
+	return &Service{Store: s, Hub: h, Upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}, waiting: map[uuid.UUID]chan []byte{}, configs: map[uuid.UUID]*configConnection{}}
 }
 
 func (s *Service) setWaiting(id uuid.UUID, out chan []byte, waiting bool) {
@@ -192,19 +264,19 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	s.addConfigConnection(id, out)
 	if s.Hub.Add(id, out) {
 
 		s.Store.RunnerDisconnected(context.Background(), id)
 	}
 	defer func() {
 		s.setWaiting(id, out, false)
+		s.removeConfigConnection(id, out)
 		if s.Hub.Remove(id, out) {
 			s.Store.RunnerDisconnected(context.Background(), id)
 		}
 	}()
 
-	configSyncEnabled := false
-	configSynced := false
 	for {
 		var msg Envelope
 		if err := conn.ReadJSON(&msg); err != nil {
@@ -235,8 +307,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid runner registration"))
 				continue
 			}
-			configSyncEnabled = hasCapability(p.Capabilities, "config_sync")
-			configSynced = !configSyncEnabled
+			configSyncEnabled := hasCapability(p.Capabilities, "config_sync")
+			s.configureConnection(id, out, configSyncEnabled)
 			welcome := map[string]any{"runner_id": id, "status": "connected"}
 			if named, ok := s.Store.(RunnerNameStore); ok {
 				if name, nameErr := named.RunnerName(r.Context(), id); nameErr == nil && name != "" {
@@ -253,7 +325,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "runner.snapshot_ack":
 			var ack runnerSnapshotAck
 			_ = json.Unmarshal(msg.Payload, &ack)
-			if cs, ok := s.configStore(); ok {
+			cs, csOK := s.configStore()
+			if csOK {
 				if snap, snapErr := cs.RunnerSnapshot(r.Context(), id); snapErr == nil {
 					if ack.ConfigRevision > 0 && ack.ConfigRevision != snap.ConfigRevision {
 						_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "error": "snapshot revision mismatch", "snapshot": snap})})
@@ -262,7 +335,13 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			configSynced = true
+			if op := s.markConfigSynced(id, out); op != nil {
+				if !s.SendConfigApply(*op) && csOK {
+					if failedSnap, failErr := cs.FailRunnerConfig(r.Context(), id, op.ID, "runner disconnected before configuration could be applied"); failErr == nil {
+						_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "operation_id": op.ID, "error": "runner offline", "snapshot": failedSnap})})
+					}
+				}
+			}
 		case "runner.config.update":
 			var upd runnerConfigUpdate
 			if json.Unmarshal(msg.Payload, &upd) != nil {
@@ -287,7 +366,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(payload)})
 				continue
 			}
-			configSynced = true
+			s.markConfigSynced(id, out)
 			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "pending", "operation_id": op.ID, "snapshot": snap})})
 			if !s.SendConfigApply(op) {
 				if failedSnap, failErr := cs.FailRunnerConfig(r.Context(), id, op.ID, "runner disconnected before configuration could be applied"); failErr == nil {
@@ -358,10 +437,6 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.Store.Heartbeat(r.Context(), id, uuid.Nil, *p.CPUPercent, *p.MemoryPercent)
 			}
 		case "runner.ready":
-			if configSyncEnabled && !configSynced {
-				_ = s.reply(id, errorMessage(msg.MessageID, "snapshot acknowledgement required"))
-				continue
-			}
 			s.setWaiting(id, out, false)
 			assignment, err := s.Store.Lease(r.Context(), id)
 			if errors.Is(err, store.ErrNoJob) {

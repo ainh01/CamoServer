@@ -113,6 +113,16 @@ func TestConfigUpdateWithCurrentRevisionAcknowledgesSnapshot(t *testing.T) {
 	if welcome.Type != "runner.welcome" {
 		t.Fatalf("expected runner.welcome, got %#v", welcome)
 	}
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.ready", MessageID: "early-ready"}); err != nil {
+		t.Fatal(err)
+	}
+	var earlyIdle Envelope
+	if err := conn.ReadJSON(&earlyIdle); err != nil {
+		t.Fatal(err)
+	}
+	if earlyIdle.Type != "runner.idle" {
+		t.Fatalf("runner.ready before snapshot acknowledgement was rejected: %#v payload=%s", earlyIdle, earlyIdle.Payload)
+	}
 	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.config.update", MessageID: "update", Payload: text(map[string]any{"base_revision": 1, "origin": "admin", "name": "renamed", "state": "ready", "worker_limit": 3, "proxies": []string{}})}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +159,61 @@ func TestConfigUpdateWithCurrentRevisionAcknowledgesSnapshot(t *testing.T) {
 	}
 	if idle.Type != "runner.idle" {
 		t.Fatalf("valid config update did not acknowledge the snapshot: %#v payload=%s", idle, idle.Payload)
+	}
+}
+
+func TestConfigApplyWaitsForSnapshotAcknowledgement(t *testing.T) {
+	runnerID := uuid.New()
+	backend := &configSyncStore{snapshot: phase3.RunnerSnapshot{RunnerID: runnerID, ConfigRevision: 1, Config: phase3.RunnerConfigValues{Name: "runner", State: "ready", WorkerLimit: 2, Proxies: []string{}}}}
+	hub := New()
+	service := NewService(backend, hub)
+	server := httptest.NewServer(service)
+	defer server.Close()
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "?runner_id=" + runnerID.String()
+	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: text(map[string]any{"name": "runner", "slot_limit": 2, "capabilities": []string{"config_sync"}})}); err != nil {
+		t.Fatal(err)
+	}
+	var welcome Envelope
+	if err := conn.ReadJSON(&welcome); err != nil {
+		t.Fatal(err)
+	}
+	if welcome.Type != "runner.welcome" {
+		t.Fatalf("expected runner.welcome, got %#v", welcome)
+	}
+	op := phase3.RunnerConfigOperation{ID: uuid.New(), RunnerID: runnerID, BaseRevision: 1, Config: phase3.RunnerConfigValues{Name: "renamed", State: "ready", WorkerLimit: 3, Proxies: []string{}}}
+	if !service.SendConfigApply(op) {
+		t.Fatal("connected runner rejected configuration operation")
+	}
+	var snapshot Envelope
+	if err := conn.ReadJSON(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Type != "runner.snapshot" {
+		t.Fatalf("apply was sent before snapshot acknowledgement: %#v payload=%s", snapshot, snapshot.Payload)
+	}
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.snapshot_ack", MessageID: "ack", Payload: text(map[string]any{"runner_id": runnerID, "config_revision": 1})}); err != nil {
+		t.Fatal(err)
+	}
+	var apply Envelope
+	if err := conn.ReadJSON(&apply); err != nil {
+		t.Fatal(err)
+	}
+	if apply.Type != "runner.config.apply" {
+		t.Fatalf("expected queued runner.config.apply after acknowledgement, got %#v payload=%s", apply, apply.Payload)
+	}
+	var payload struct {
+		OperationID uuid.UUID `json:"operation_id"`
+	}
+	if err := json.Unmarshal(apply.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.OperationID != op.ID {
+		t.Fatalf("queued apply operation = %s, want %s", payload.OperationID, op.ID)
 	}
 }
 
