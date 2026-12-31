@@ -739,9 +739,7 @@ func TestPhase3ConfigSyncAdminOriginAndLegacyCompatibility(t *testing.T) {
 
 	adminID := uuid.New()
 	conn, welcome := dialPhase3Sync(t, env.phaseURL, adminID, "admin-runner", 2, []string{"phase3", "config_sync"})
-	initial := welcomePhase3Snapshot(t, welcome)
-	ackPhase3Snapshot(t, conn, initial)
-	expectPhase3Idle(t, conn)
+	welcomePhase3Snapshot(t, welcome)
 
 	sendEnvelope(t, conn, runnerhub.Envelope{
 		Protocol:  runnerhub.ProtocolVersion,

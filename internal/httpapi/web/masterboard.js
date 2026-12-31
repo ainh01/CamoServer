@@ -193,6 +193,13 @@
         return editorState.latest || editorState.confirmed || null;
     }
 
+    function editorServerChanged(snap) {
+        const confirmed = editorState.confirmed;
+        return !confirmed ||
+            Number(snap.config_revision || 0) !== Number(confirmed.config_revision || 0) ||
+            JSON.stringify(snap.config || {}) !== JSON.stringify(confirmed.config || {});
+    }
+
     function renderEditorMeta() {
         const meta = $("mb-runner-meta");
         if (!meta || !editorState) return;
@@ -377,7 +384,7 @@
                 }
                 if (sync.status === "failed") {
                     editorState.pendingOpId = null;
-                    editorState.serverChanged = true;
+                    editorState.serverChanged = editorServerChanged(snap);
                     const save = $("mb-runner-save");
                     if (save) {
                         save.disabled = false;
@@ -390,11 +397,7 @@
                 }
             }
         }
-        const confirmed = editorState.confirmed;
-        const changedOnServer =
-            !confirmed ||
-            Number(snap.config_revision || 0) !== Number(confirmed.config_revision || 0) ||
-            JSON.stringify(snap.config || {}) !== JSON.stringify(confirmed.config || {});
+        const changedOnServer = editorServerChanged(snap);
         if (!editorState.dirty) {
             if (!editorState.pendingOpId && (changedOnServer || Number(snap.config_revision || 0) >= editorState.baseRevision)) {
                 editorState.confirmed = snap;

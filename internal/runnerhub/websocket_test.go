@@ -2,6 +2,7 @@ package runnerhub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"camoucat.local/server/internal/domain"
+	"camoucat.local/server/internal/phase3"
 	"camoucat.local/server/internal/store"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -63,6 +65,92 @@ func (s *dispatcherStore) CompleteAttempt(context.Context, uuid.UUID, uuid.UUID,
 }
 
 func (s *dispatcherStore) RunnerDisconnected(context.Context, uuid.UUID) {}
+
+type configSyncStore struct {
+	dispatcherStore
+	snapshot phase3.RunnerSnapshot
+}
+
+func (s *configSyncStore) RunnerSnapshot(context.Context, uuid.UUID) (phase3.RunnerSnapshot, error) {
+	return s.snapshot, nil
+}
+
+func (s *configSyncStore) SubmitRunnerConfig(_ context.Context, id uuid.UUID, baseRevision int64, name, state string, workers int, proxies []string, origin string) (phase3.RunnerConfigOperation, phase3.RunnerSnapshot, error) {
+	op := phase3.RunnerConfigOperation{ID: uuid.New(), RunnerID: id, BaseRevision: baseRevision, Origin: origin, Status: "pending", Config: phase3.RunnerConfigValues{Name: name, State: state, WorkerLimit: workers, Proxies: proxies}}
+	snapshot := s.snapshot
+	snapshot.Sync = phase3.RunnerSync{Status: "pending", OperationID: &op.ID}
+	return op, snapshot, nil
+}
+
+func (s *configSyncStore) ConfirmRunnerConfig(context.Context, uuid.UUID, uuid.UUID, string, int) (phase3.RunnerSnapshot, error) {
+	return s.snapshot, nil
+}
+
+func (s *configSyncStore) FailRunnerConfig(context.Context, uuid.UUID, uuid.UUID, string) (phase3.RunnerSnapshot, error) {
+	return s.snapshot, nil
+}
+
+func TestConfigUpdateWithCurrentRevisionAcknowledgesSnapshot(t *testing.T) {
+	runnerID := uuid.New()
+	backend := &configSyncStore{snapshot: phase3.RunnerSnapshot{RunnerID: runnerID, ConfigRevision: 1, Config: phase3.RunnerConfigValues{Name: "runner", State: "ready", WorkerLimit: 2, Proxies: []string{}}}}
+	hub := New()
+	service := NewService(backend, hub)
+	server := httptest.NewServer(service)
+	defer server.Close()
+	url := "ws" + strings.TrimPrefix(server.URL, "http") + "?runner_id=" + runnerID.String()
+	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.hello", MessageID: "hello", Payload: text(map[string]any{"name": "runner", "slot_limit": 2, "capabilities": []string{"config_sync"}})}); err != nil {
+		t.Fatal(err)
+	}
+	var welcome Envelope
+	if err := conn.ReadJSON(&welcome); err != nil {
+		t.Fatal(err)
+	}
+	if welcome.Type != "runner.welcome" {
+		t.Fatalf("expected runner.welcome, got %#v", welcome)
+	}
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.config.update", MessageID: "update", Payload: text(map[string]any{"base_revision": 1, "origin": "admin", "name": "renamed", "state": "ready", "worker_limit": 3, "proxies": []string{}})}); err != nil {
+		t.Fatal(err)
+	}
+	var status Envelope
+	if err := conn.ReadJSON(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Type != "runner.config_status" {
+		t.Fatalf("expected runner.config_status, got %#v", status)
+	}
+	var payload struct {
+		Status string `json:"status"`
+		Error  string `json:"error"`
+	}
+	if err := json.Unmarshal(status.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Status != "pending" {
+		t.Fatalf("current-revision update was rejected: %#v", payload)
+	}
+	var apply Envelope
+	if err := conn.ReadJSON(&apply); err != nil {
+		t.Fatal(err)
+	}
+	if apply.Type != "runner.config.apply" {
+		t.Fatalf("expected runner.config.apply, got %#v", apply)
+	}
+	if err := conn.WriteJSON(Envelope{Protocol: ProtocolVersion, Type: "runner.ready", MessageID: "ready"}); err != nil {
+		t.Fatal(err)
+	}
+	var idle Envelope
+	if err := conn.ReadJSON(&idle); err != nil {
+		t.Fatal(err)
+	}
+	if idle.Type != "runner.idle" {
+		t.Fatalf("valid config update did not acknowledge the snapshot: %#v payload=%s", idle, idle.Payload)
+	}
+}
 
 func TestDispatcherAssignsNewWorkToIdleRunner(t *testing.T) {
 	backend := &dispatcherStore{}

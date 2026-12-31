@@ -297,8 +297,11 @@ change the configuration revision.
 - A NACK, disconnect, 30-second timeout or server restart fails a pending
   operation while leaving the confirmed snapshot unchanged. Reconnecting
   runners receive the confirmed snapshot in `runner.welcome` and must
-  acknowledge it (`runner.snapshot_ack`) before requesting jobs or submitting
-  changes. Proxy hashing uses the trimmed ordered non-empty LF lines plus a
+  acknowledge it (`runner.snapshot_ack`) before requesting jobs. A
+  `runner.config.update` with the current `base_revision` also acknowledges
+  the snapshot, allowing an Admin to save immediately after reconnecting;
+  stale revisions are still rejected. Proxy hashing uses the trimmed ordered
+  non-empty LF lines plus a
   trailing newline, so an empty pool is valid and converges to `proxies: []`.
 - The saved name is authoritative: a reconnect keeps the confirmed name unless
   `runner.hello` explicitly sends `name_changed: true`; `runner.welcome`

@@ -264,10 +264,6 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			configSynced = true
 		case "runner.config.update":
-			if !configSynced {
-				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "failed", "error": "snapshot acknowledgement required"})})
-				continue
-			}
 			var upd runnerConfigUpdate
 			if json.Unmarshal(msg.Payload, &upd) != nil {
 				_ = s.reply(id, errorMessage(msg.MessageID, "invalid configuration update"))
@@ -291,6 +287,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(payload)})
 				continue
 			}
+			configSynced = true
 			_ = s.reply(id, Envelope{Protocol: ProtocolVersion, Type: "runner.config_status", MessageID: msg.MessageID, RunnerID: id, Payload: text(map[string]any{"status": "pending", "operation_id": op.ID, "snapshot": snap})})
 			if !s.SendConfigApply(op) {
 				if failedSnap, failErr := cs.FailRunnerConfig(r.Context(), id, op.ID, "runner disconnected before configuration could be applied"); failErr == nil {

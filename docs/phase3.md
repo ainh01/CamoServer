@@ -298,8 +298,8 @@ differences are the address and the tables behind them.
 | Machine sends | Server answers |
 |---|---|
 | `runner.hello` (capabilities may include `config_sync`) | `runner.welcome` with `{name, snapshot}` (the confirmed snapshot) |
-| `runner.snapshot_ack` with `{runner_id, config_revision}` | none; required once per connection before `runner.ready` or `runner.config.update` when `config_sync` is advertised |
-| `runner.config.update` with `{base_revision, origin?, name, state, worker_limit, proxies}` | `runner.config_status` (`pending` with `operation_id` and snapshot, or `failed` with error and current snapshot); then `runner.config.apply` is pushed to the connection |
+| `runner.snapshot_ack` with `{runner_id, config_revision}` | none; required once per connection before `runner.ready` when `config_sync` is advertised |
+| `runner.config.update` with `{base_revision, origin?, name, state, worker_limit, proxies}` | `runner.config_status` (`pending` with `operation_id` and snapshot, or `failed` with error and current snapshot); then `runner.config.apply` is pushed to the connection. An accepted update with the current `base_revision` also acknowledges the snapshot |
 | `runner.config.apply_ack` with `{operation_id, proxy_sha256, proxy_count}` | `runner.snapshot` (new confirmed snapshot) and `runner.config_status` `confirmed` |
 | `runner.config.apply_nack` with `{operation_id, error}` | `runner.snapshot` (unchanged confirmed snapshot) and `runner.config_status` `failed` |
 | `runner.runtime` with `{cpu_percent, memory_percent}` | none; updates live runtime status without bumping `config_revision` |
@@ -336,8 +336,11 @@ Live configuration sync is negotiated by the `config_sync` capability. Servers
 keep old Admins working when it is absent (they run jobs normally, but Board
 configuration changes return `409 admin_upgrade_required`). For a capable
 Admin the server sends the confirmed snapshot in `runner.welcome`; the Admin
-applies it, answers `runner.snapshot_ack`, and only then may request jobs. If
-the acknowledged revision is stale, the server replies with
+applies it, answers `runner.snapshot_ack`, and only then may request jobs. An
+accepted `runner.config.update` with the current `base_revision` also
+acknowledges the snapshot, so saving immediately after reconnecting cannot
+deadlock on a missing acknowledgement. If the acknowledged revision is stale,
+the server replies with
 `runner.config_status failed` (`snapshot revision mismatch`) and resends
 `runner.snapshot`.
 
