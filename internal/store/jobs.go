@@ -611,6 +611,12 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	if data == nil {
 		data = map[string]any{}
 	}
+	if domain.RunnerErrorNeedsName(message) {
+		var runnerName string
+		if err := s.DB.QueryRow(ctx, `SELECT name FROM runners WHERE id=$1`, runnerID).Scan(&runnerName); err == nil {
+			message = domain.FormatRunnerError(runnerName, message)
+		}
+	}
 	tag, err := s.DB.Exec(ctx, `INSERT INTO job_events(job_id,attempt_id,level,phase,message,data) SELECT ja.job_id,ja.id,$3,$4,$5,$6 FROM job_attempts ja JOIN jobs j ON j.active_attempt_id=ja.id WHERE ja.id=$1 AND ja.runner_id=$2`, attemptID, runnerID, level, phase, message, data)
 	if err != nil {
 		return err
@@ -733,6 +739,12 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	}
 	errorCode, _ := result["error_code"].(string)
 	errorMessage, _ := result["error_message"].(string)
+	if outcome != "succeeded" && domain.RunnerErrorNeedsName(errorMessage) {
+		var runnerName string
+		if nameErr := tx.QueryRow(ctx, `SELECT name FROM runners WHERE id=$1`, runnerID).Scan(&runnerName); nameErr == nil {
+			errorMessage = domain.FormatRunnerError(runnerName, errorMessage)
+		}
+	}
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state=$2,result=$3,error_code=$4,error_message=$5,roblox_account_id=CASE WHEN $6::uuid IS NULL THEN roblox_account_id ELSE $6 END,finished_at=now(),lease_expires_at=NULL WHERE id=$1`, jobID, outcome, result, errorCode, errorMessage, nilIfUUID(roblox)); err != nil {
 		return err
 	}

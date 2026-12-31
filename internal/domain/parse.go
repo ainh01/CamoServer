@@ -142,6 +142,23 @@ func validPort(value string) bool {
 	return err == nil && port >= 1 && port <= 65535
 }
 
+func RunnerErrorNeedsName(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "captcha detected at signup") || strings.Contains(lower, "proxy ip dirty")
+}
+
+func FormatRunnerError(runnerName, message string) string {
+	if !RunnerErrorNeedsName(message) {
+		return message
+	}
+	message = strings.TrimSpace(message)
+	name := strings.TrimSpace(runnerName)
+	if message == "" || name == "" || strings.HasPrefix(message, name+" ") || strings.HasPrefix(message, name+":") {
+		return message
+	}
+	return name + " " + message
+}
+
 const maxDownloadLinkLength = 2048
 
 func ValidateDownloadLink(link DownloadLink) (DownloadLink, error) {

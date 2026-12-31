@@ -438,6 +438,30 @@ func TestPhase3CopyConsistentHealsLegacyAndKeepsFailedArchived(t *testing.T) {
 	}
 }
 
+func TestPhase3CaptchaErrorKeepsRunnerName(t *testing.T) {
+	env := newPhase3(t)
+	cookie := p3Cookie("444444444", "alice")
+	if code, body := p3Create(t, env, "alice:secret:"+cookie, 1); code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, body)
+	}
+	conn, _ := p3Dial(t, env.phaseURL, "/api/v3/ws", "MAY 6", 1)
+	msg := p3Ready(t, conn)
+	p3Work(t, msg)
+	message := "[Rb10] CAPTCHA detected at signup: Press-and-hold button shown (proxy IP dirty)"
+	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "job.event", MessageID: "captcha-event", JobID: msg.JobID, AttemptID: msg.AttemptID, Payload: p3JSON(map[string]any{"level": "error", "phase": "signup", "message": message})})
+	if ack := p3Result(t, conn, msg, map[string]any{"outcome": "failed", "error_code": "captcha", "error_message": message}); ack.Type != "job.ack_result" {
+		t.Fatalf("failed result: %#v", ack)
+	}
+	job := p3Job(t, env, msg.JobID.String())
+	if job["error_message"] != "MAY 6 "+message {
+		t.Fatalf("captcha error without runner name: %#v", job)
+	}
+	code, body := p3Request(t, "GET", env.phaseURL+"/api/v3/jobs/"+msg.JobID.String()+"/events", nil)
+	if code != http.StatusOK || !strings.Contains(body, "MAY 6 "+message) || strings.Contains(body, "MAY 6 MAY 6") {
+		t.Fatalf("captcha event without runner name: %d %s", code, body)
+	}
+}
+
 func TestPhase3NormalCursorSuccess(t *testing.T) {
 	env := newPhase3(t)
 	cookie := p3Cookie("444444444", "alice")

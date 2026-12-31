@@ -82,9 +82,10 @@ One more button in the tab bar, one page, one script file. The page has:
   account-restoration rule as a single cancel, while active jobs are marked
   `cancel_requested` and their runners notified.
 - **Job detail:** state, runner, attempt, finish-acc flag, error and the events
-  of one job. The server records assignment, acknowledgement, lease expiration
-  and result events itself, so a job is never blank even when the runner sends
-  no progress events.
+  of one job. Signup CAPTCHA and dirty-proxy errors carry the runner name in
+  front of the original message. The server records assignment,
+  acknowledgement, lease expiration and result events itself, so a job is
+  never blank even when the runner sends no progress events.
 - **Runners:** one compact row per machine with only the name, a round
   connected/disconnected light, ready/maintenance, proxy count and **Edit**.
   Rows sort ready before maintenance, connected before disconnected, then by

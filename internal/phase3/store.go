@@ -553,6 +553,12 @@ func (s *Store) AddEvent(ctx context.Context, runnerID, attemptID uuid.UUID, lev
 	if data == nil {
 		data = map[string]any{}
 	}
+	if domain.RunnerErrorNeedsName(message) {
+		var runnerName string
+		if err := s.DB.QueryRow(ctx, `SELECT name FROM phase3.runners WHERE id=$1`, runnerID).Scan(&runnerName); err == nil {
+			message = domain.FormatRunnerError(runnerName, message)
+		}
+	}
 	_, _ = s.DB.Exec(ctx, `UPDATE phase3.jobs SET lease_expires_at=now()+interval '5 minutes' WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID)
 	tag, err := s.DB.Exec(ctx, `INSERT INTO phase3.job_events(job_id,attempt_id,level,phase,message,data) SELECT id,active_attempt_id,$3,$4,$5,$6 FROM phase3.jobs WHERE active_attempt_id=$1 AND runner_id=$2 AND state IN ('assigned','running')`, attemptID, runnerID, level, phase, message, data)
 	if err != nil {
@@ -648,6 +654,12 @@ func (s *Store) CompleteAttempt(ctx context.Context, runnerID, attemptID uuid.UU
 	}
 	errorCode, _ := result["error_code"].(string)
 	errorMessage, _ := result["error_message"].(string)
+	if outcome != "succeeded" && domain.RunnerErrorNeedsName(errorMessage) {
+		var runnerName string
+		if nameErr := s.DB.QueryRow(ctx, `SELECT name FROM phase3.runners WHERE id=$1`, runnerID).Scan(&runnerName); nameErr == nil {
+			errorMessage = domain.FormatRunnerError(runnerName, errorMessage)
+		}
+	}
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err

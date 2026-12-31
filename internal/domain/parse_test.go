@@ -60,6 +60,19 @@ func TestValidateProxyPreservesDisabledState(t *testing.T) {
 	}
 }
 
+func TestFormatRunnerError(t *testing.T) {
+	message := "[Rb10] CAPTCHA detected at signup: Press-and-hold button shown (proxy IP dirty)"
+	if got := FormatRunnerError("MAY 6", message); got != "MAY 6 "+message {
+		t.Fatalf("unexpected formatted error: %q", got)
+	}
+	if got := FormatRunnerError("MAY 6", "MAY 6 "+message); got != "MAY 6 "+message {
+		t.Fatalf("runner name was duplicated: %q", got)
+	}
+	if got := FormatRunnerError("MAY 6", "registration failed"); got != "registration failed" {
+		t.Fatalf("unrelated error changed: %q", got)
+	}
+}
+
 func TestParseHarvestLinePreservesCookieColons(t *testing.T) {
 	account, err := ParseHarvestLine("name:matkhau:cookie:value\r\n")
 	if err != nil {

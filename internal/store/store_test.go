@@ -255,6 +255,43 @@ func TestProxyRoundRobinAndDuplicateJobGuard(t *testing.T) {
 	}
 }
 
+func TestCaptchaErrorKeepsRunnerName(t *testing.T) {
+	ctx := context.Background()
+	st := database(t)
+	runnerID := uuid.New()
+	if err := st.RunnerHello(ctx, runnerID, "MAY 6", "linux", "dev", 1, []string{"headless"}); err != nil {
+		t.Fatal(err)
+	}
+	account := googleAccount(t, st, "captcha@example.test")
+	proxy(t, st, "proxy.test")
+	job, err := st.CreateJob(ctx, domain.Job{Type: "phase1", GoogleAccountID: &account.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := st.Lease(ctx, runnerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.StartAttempt(ctx, runnerID, assignment.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	message := "[Rb10] CAPTCHA detected at signup: Press-and-hold button shown (proxy IP dirty)"
+	if err := st.AddEvent(ctx, runnerID, assignment.AttemptID, "error", "signup", message, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteAttempt(ctx, runnerID, assignment.AttemptID, map[string]any{"outcome": "failed", "error_code": "captcha", "error_message": message}); err != nil {
+		t.Fatal(err)
+	}
+	job, err = st.GetJob(ctx, job.ID)
+	if err != nil || job.ErrorMessage != "MAY 6 "+message {
+		t.Fatalf("captcha error without runner name: %#v %v", job, err)
+	}
+	events, err := st.JobEvents(ctx, job.ID)
+	if err != nil || len(events) != 1 || events[0].Message != "MAY 6 "+message {
+		t.Fatalf("captcha event without runner name: %#v %v", events, err)
+	}
+}
+
 func TestJobLifecycleAndIdempotentResults(t *testing.T) {
 	ctx := context.Background()
 	st := database(t)

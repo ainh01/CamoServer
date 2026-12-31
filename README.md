@@ -648,7 +648,7 @@ Runner-to-server messages:
 | `runner.ready` | none | Requests work; server replies `job.assign` or `runner.idle`; after an idle reply, new work may arrive asynchronously as `job.assign` |
 | `runner.heartbeat` | `cpu_percent`, `memory_percent` | Updates runner usage and extends the active lease; replies `runner.heartbeat_ack` |
 | `job.ack` | none | Moves an assigned attempt to `running` |
-| `job.event` / `job.progress` | `level`, `phase`, `message`, `data` | Stores a job event |
+| `job.event` / `job.progress` | `level`, `phase`, `message`, `data` | Stores a job event; signup CAPTCHA and dirty-proxy errors are prefixed with the runner name |
 | `job.result` | `outcome`, plus job-type fields | Finalizes the attempt; replies `job.ack_result` |
 
 `job.result` outcomes are `succeeded`, `failed` and `canceled`. Success fields
