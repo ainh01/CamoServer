@@ -110,7 +110,9 @@ One more button in the tab bar, one page, one script file. The page has:
   Phase 2 or aggregate proxies; Load targets matching online Phase 3 runners,
   restoring each proxy list through the revisioned config sync (or a direct
   edit for a legacy Admin without `config_sync`) while leaving offline and
-  unbacked runners untouched.
+  unbacked runners untouched. **Split proxy** opens a proxy textarea and
+  applies a shuffled even split to every connected Phase 3 runner, overwriting
+  its old proxy list through the same config sync or legacy direct edit.
 - **Download:** writes the `username:password:cookie` lines of the
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the
@@ -400,6 +402,7 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `GET /api/v3/runner-proxy-slots` | List the five fixed proxy backup slots with `saved_at`, `runner_count` and `proxy_count` |
 | `PUT /api/v3/runner-proxy-slots/{slot}` | Save the current proxies of connected Phase 3 runners into slot `1-5` |
 | `POST /api/v3/runner-proxy-slots/{slot}/load` | Restore the slot to matching online Phase 3 runners; returns `{slot, applied, unchanged, failed, errors?}` |
+| `POST /api/v3/runner-proxies/split` | Body `{text}`; shuffle the pasted proxies, divide them evenly across connected Phase 3 runners, overwrite each runner's proxies, and return `{runners, proxies, applied, unchanged, failed, errors?}` |
 | `GET /api/v3/events` | SSE stream of snapshot changes: initial `event: snapshot` `{seq, snapshot}` per runner, then one per change; 15-second keepalive comments |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
 | `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `max_attempts` defaults to 20; `limit` caps the non-empty rows processed (0 or omitted means all); lines past the queue cap are counted as ignored; returns inserted, duplicates, ignored and rejected lines |

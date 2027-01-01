@@ -1653,3 +1653,93 @@ func TestPhase3RunnerProxySlotBackupAndLoad(t *testing.T) {
 		t.Fatalf("offline runner should not be restored: %q err=%v", offlineText, err)
 	}
 }
+
+func TestPhase3SplitRunnerProxies(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
+		t.Fatal(err)
+	}
+	proxies := []string{
+		"http://user:pass@split1.test:8080",
+		"http://user:pass@split2.test:8080",
+		"http://user:pass@split3.test:8080",
+		"http://user:pass@split4.test:8080",
+		"http://user:pass@split5.test:8080",
+	}
+	text := strings.Join(proxies, "\n")
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/runner-proxies/split", map[string]string{"text": " \n "}); code != http.StatusBadRequest || !strings.Contains(body, "invalid_runner") {
+		t.Fatalf("empty split should be rejected: %d %s", code, body)
+	}
+	if code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/runner-proxies/split", map[string]string{"text": text}); code != http.StatusConflict || !strings.Contains(body, "no_online_runners") {
+		t.Fatalf("split without online runners should conflict: %d %s", code, body)
+	}
+
+	syncID := uuid.New()
+	syncConn, welcome := dialPhase3Sync(t, env.phaseURL, syncID, "online-sync", 2, []string{"phase3", "config_sync"})
+	ackPhase3Snapshot(t, syncConn, welcomePhase3Snapshot(t, welcome))
+
+	legacyID := uuid.New()
+	dialPhase3Sync(t, env.phaseURL, legacyID, "online-legacy", 1, []string{"phase3"})
+	if _, err := env.store.UpdateRunnerProxies(ctx, legacyID, []string{"http://user:pass@legacy-old.test:8080"}); err != nil {
+		t.Fatal(err)
+	}
+
+	offlineID := uuid.New()
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,state,slot_limit,connected) VALUES($1,'offline-runner','ready',1,false)`, offlineID); err != nil {
+		t.Fatal(err)
+	}
+	offlineProxy := "http://user:pass@split-offline.test:8080"
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.runner_proxies(runner_id,line_no,proxy) VALUES($1,1,$2)`, offlineID, offlineProxy); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := p3Request(t, "POST", env.phaseURL+"/api/v3/runner-proxies/split", map[string]string{"text": text})
+	if code != http.StatusOK {
+		t.Fatalf("split proxy status %d: %s", code, body)
+	}
+	var split struct {
+		Runners   int      `json:"runners"`
+		Proxies   int      `json:"proxies"`
+		Applied   int      `json:"applied"`
+		Unchanged int      `json:"unchanged"`
+		Failed    int      `json:"failed"`
+		Errors    []string `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(body), &split); err != nil {
+		t.Fatal(err)
+	}
+	if split.Runners != 2 || split.Proxies != 5 || split.Applied != 2 || split.Unchanged != 0 || split.Failed != 0 {
+		t.Fatalf("unexpected split result: %#v", split)
+	}
+
+	msg := readEnvelopeWithin(t, syncConn, 5*time.Second)
+	if msg.Type != "runner.config.apply" {
+		t.Fatalf("expected runner.config.apply for online sync runner, got %#v payload=%s", msg, msg.Payload)
+	}
+	var apply phase3ApplyPayload
+	if err := json.Unmarshal(msg.Payload, &apply); err != nil {
+		t.Fatal(err)
+	}
+	confirmPhase3Apply(t, syncConn, phase3.RunnerConfigOperation{ID: apply.OperationID, BaseRevision: apply.BaseRevision, Config: apply.Config})
+
+	legacySnap := phase3Snapshot(t, env, legacyID)
+	syncLen, legacyLen := len(apply.Config.Proxies), len(legacySnap.Config.Proxies)
+	if syncLen+legacyLen != len(proxies) || syncLen-legacyLen > 1 || legacyLen-syncLen > 1 {
+		t.Fatalf("split should divide proxies evenly: sync=%d legacy=%d", syncLen, legacyLen)
+	}
+	got := append(append([]string{}, apply.Config.Proxies...), legacySnap.Config.Proxies...)
+	slices.Sort(got)
+	want := append([]string{}, proxies...)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("split proxies = %v, want %v", got, want)
+	}
+	if slices.Contains(legacySnap.Config.Proxies, "http://user:pass@legacy-old.test:8080") {
+		t.Fatalf("split should overwrite old proxies: %v", legacySnap.Config.Proxies)
+	}
+	offlineText, err := env.store.RunnerProxies(ctx, offlineID)
+	if err != nil || offlineText != offlineProxy+"\n" {
+		t.Fatalf("offline runner should not be touched by split: %q err=%v", offlineText, err)
+	}
+}

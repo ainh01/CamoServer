@@ -615,6 +615,7 @@
                 <div class="mb-proxy-slot-head">
                     <button class="btn secondary small" type="button" id="p3-proxy-backup">Backup proxy</button>
                     <button class="btn secondary small" type="button" id="p3-proxy-load">Load proxy</button>
+                    <button class="btn secondary small" type="button" id="p3-proxy-split">Split proxy</button>
                 </div>
             </div>
             <div class="mb-runner-list" id="p3-runners-body"></div>
@@ -687,6 +688,7 @@
                     <div class="mb-proxy-slot-head">
                         <button class="btn secondary small" type="button" id="mb-proxy-backup">Backup proxy</button>
                         <button class="btn secondary small" type="button" id="mb-proxy-load">Load proxy</button>
+                        <button class="btn secondary small" type="button" id="mb-proxy-split">Split proxy</button>
                     </div>
                 </div>
                 <div class="mb-runner-list" id="mb-runners-phase3"></div>
@@ -745,6 +747,21 @@
         <div class="mb-proxy-slot-list" id="mb-proxy-slot-list"></div>
         <div class="form-actions mb-runner-dialog-actions">
             <button class="btn secondary" type="button" id="mb-proxy-slot-close">Close</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="mb-runner-dialog" id="mb-proxy-split-dialog" aria-labelledby="mb-proxy-split-title">
+    <form method="dialog" id="mb-proxy-split-form">
+        <h2 id="mb-proxy-split-title">Split proxy</h2>
+        <p class="muted mb-runner-meta">Chia đều proxy (đã shuffle) cho tất cả runner Phase 3 đang online, ghi đè proxy cũ.</p>
+        <label class="field">
+            <span>Proxy <span class="mb-proxy-count" id="mb-proxy-split-count"></span></span>
+            <textarea id="mb-proxy-split-text" class="mb-proxy-textarea" rows="10" spellcheck="false" placeholder="Mỗi proxy một dòng, tối đa 100000 dòng"></textarea>
+        </label>
+        <div class="form-actions mb-runner-dialog-actions">
+            <button class="btn secondary" type="button" id="mb-proxy-split-close">Close</button>
+            <button class="btn primary" type="submit" id="mb-proxy-split-apply">Apply</button>
         </div>
     </form>
 </dialog>

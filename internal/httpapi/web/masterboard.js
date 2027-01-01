@@ -17,6 +17,7 @@
     let proxySlotMode = "backup";
     let proxySlotBusy = false;
     let proxySlots = normalizeProxySlots([]);
+    let splitProxyBusy = false;
 
     function mbVisible() {
         const page = $("page-masterboard");
@@ -624,6 +625,67 @@
         }
     }
 
+    function updateSplitProxyCount() {
+        const label = $("mb-proxy-split-count");
+        if (label) label.textContent = `— ${countProxyLines($("mb-proxy-split-text").value).toLocaleString()} dòng`;
+    }
+
+    function closeSplitProxyDialog() {
+        const dialog = $("mb-proxy-split-dialog");
+        if (dialog && dialog.open) dialog.close();
+    }
+
+    function setSplitProxyBusy(value) {
+        splitProxyBusy = value;
+        $("mb-proxy-split-apply").disabled = value;
+        $("mb-proxy-split-text").disabled = value;
+        $("mb-proxy-split-close").disabled = value;
+        $("mb-proxy-split-apply").textContent = value ? "Applying…" : "Apply";
+    }
+
+    function openSplitProxyDialog() {
+        const dialog = $("mb-proxy-split-dialog");
+        if (!dialog) return;
+        $("mb-proxy-split-text").value = "";
+        updateSplitProxyCount();
+        setSplitProxyBusy(false);
+        if (typeof dialog.showModal === "function" && !dialog.open) dialog.showModal();
+        $("mb-proxy-split-text").focus();
+    }
+
+    async function applySplitProxy(event) {
+        event.preventDefault();
+        if (splitProxyBusy) return;
+        const text = $("mb-proxy-split-text").value;
+        if (!countProxyLines(text)) {
+            toast("Hãy paste ít nhất một proxy.", true);
+            return;
+        }
+        setSplitProxyBusy(true);
+        try {
+            const { data } = await api("/api/v3/runner-proxies/split", { method: "POST", body: { text } });
+            const runners = Number((data && data.runners) || 0);
+            const proxies = Number((data && data.proxies) || 0);
+            const applied = Number((data && data.applied) || 0);
+            const unchanged = Number((data && data.unchanged) || 0);
+            const failed = Number((data && data.failed) || 0);
+            closeSplitProxyDialog();
+            if (failed) {
+                const first = data && Array.isArray(data.errors) && data.errors.length ? `: ${data.errors[0]}` : "";
+                toast(`Split proxy: ${applied} runner đã gửi, ${failed} lỗi${first}`, true);
+            } else {
+                const unchangedText = unchanged ? `, ${unchanged} runner không đổi` : "";
+                toast(`Đã chia ${proxies} proxy (shuffle) cho ${runners} runner online: ${applied} đã gửi${unchangedText}.`);
+            }
+            loadBoard();
+            window.dispatchEvent(new CustomEvent("phase3-runner-updated"));
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            setSplitProxyBusy(false);
+        }
+    }
+
     function renderRunners(listId, runners, emptyText) {
         if (listId === "mb-runners-phase3") {
             renderPhase3RunnerList($(listId), runners, emptyText, openRunnerEditor);
@@ -788,6 +850,14 @@
     $("mb-proxy-slot-close").addEventListener("click", closeProxySlotDialog);
     $("mb-proxy-slot-dialog").addEventListener("click", (event) => {
         if (event.target === $("mb-proxy-slot-dialog")) closeProxySlotDialog();
+    });
+    $("mb-proxy-split").addEventListener("click", openSplitProxyDialog);
+    $("p3-proxy-split").addEventListener("click", openSplitProxyDialog);
+    $("mb-proxy-split-close").addEventListener("click", closeSplitProxyDialog);
+    $("mb-proxy-split-form").addEventListener("submit", applySplitProxy);
+    $("mb-proxy-split-text").addEventListener("input", updateSplitProxyCount);
+    $("mb-proxy-split-dialog").addEventListener("click", (event) => {
+        if (event.target === $("mb-proxy-split-dialog")) closeSplitProxyDialog();
     });
     $("mb-runner-cancel").addEventListener("click", closeRunnerEditor);
     $("mb-runner-form").addEventListener("submit", saveRunner);

@@ -186,7 +186,9 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"không còn tính vào mục tiêu Phase 3",
 		"id=\"mb-proxy-backup\"",
 		"id=\"mb-proxy-load\"",
+		"id=\"mb-proxy-split\"",
 		"id=\"mb-proxy-slot-dialog\"",
+		"id=\"mb-proxy-split-dialog\"",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)
@@ -205,7 +207,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		t.Error("proxy backup slot dialog must live outside the hidden page sections")
 	}
 	masterboard := read("/masterboard.js")
-	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshRobloxBins", "/api/v3/runner-proxy-slots", "[1, 2, 3, 4, 5]"} {
+	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshRobloxBins", "/api/v3/runner-proxy-slots", "/api/v3/runner-proxies/split", "[1, 2, 3, 4, 5]"} {
 		if !strings.Contains(masterboard, want) {
 			t.Errorf("masterboard.js is missing live counter refresh logic %q", want)
 		}

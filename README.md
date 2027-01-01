@@ -321,7 +321,9 @@ change the configuration revision.
   `GET /api/v3/runner-proxy-slots` lists the slots (with `saved_at`,
   `runner_count` and `proxy_count`), `PUT /api/v3/runner-proxy-slots/{slot}`
   saves slot `1-5`, and `POST /api/v3/runner-proxy-slots/{slot}/load` restores
-  one slot.
+  one slot. **Split proxy** takes a pasted proxy list, shuffles it, divides it
+  evenly across connected Phase 3 runners and overwrites their old proxies;
+  `POST /api/v3/runner-proxies/split` performs the split.
 
 The live-sync tables and `config_revision` are added by migration
 `021_phase3_runner_config_sync.sql` (additive only). The five fixed proxy

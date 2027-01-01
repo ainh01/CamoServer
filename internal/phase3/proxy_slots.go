@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,10 +22,50 @@ type RunnerProxySlot struct {
 	ProxyCount  int        `json:"proxy_count"`
 }
 
-type RunnerProxySlotTarget struct {
+type RunnerProxyTarget struct {
 	RunnerID uuid.UUID
 	Name     string
 	Proxies  []string
+}
+
+func SplitRunnerProxies(proxies []string, count int) [][]string {
+	if count <= 0 {
+		return nil
+	}
+	shuffled := append([]string(nil), proxies...)
+	rand.Shuffle(len(shuffled), func(i, j int) {
+		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+	})
+	out := make([][]string, count)
+	base := len(shuffled) / count
+	extra := len(shuffled) % count
+	offset := 0
+	for i := range out {
+		n := base
+		if i < extra {
+			n++
+		}
+		out[i] = append([]string{}, shuffled[offset:offset+n]...)
+		offset += n
+	}
+	return out
+}
+
+func (s *Store) ConnectedRunnerProxyTargets(ctx context.Context) ([]RunnerProxyTarget, error) {
+	rows, err := s.DB.Query(ctx, `SELECT id,name FROM phase3.runners WHERE connected ORDER BY name,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RunnerProxyTarget{}
+	for rows.Next() {
+		item := RunnerProxyTarget{Proxies: []string{}}
+		if err := rows.Scan(&item.RunnerID, &item.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 func validateRunnerProxySlot(slot int) error {
@@ -102,7 +143,7 @@ func (s *Store) SaveRunnerProxySlot(ctx context.Context, slot int) (RunnerProxyS
 	return out, nil
 }
 
-func (s *Store) RunnerProxySlotTargets(ctx context.Context, slot int) ([]RunnerProxySlotTarget, error) {
+func (s *Store) RunnerProxySlotTargets(ctx context.Context, slot int) ([]RunnerProxyTarget, error) {
 	if err := validateRunnerProxySlot(slot); err != nil {
 		return nil, err
 	}
@@ -129,9 +170,9 @@ func (s *Store) RunnerProxySlotTargets(ctx context.Context, slot int) ([]RunnerP
 		return nil, err
 	}
 	defer rows.Close()
-	out := []RunnerProxySlotTarget{}
+	out := []RunnerProxyTarget{}
 	for rows.Next() {
-		var item RunnerProxySlotTarget
+		var item RunnerProxyTarget
 		if err := rows.Scan(&item.RunnerID, &item.Name, &item.Proxies); err != nil {
 			return nil, err
 		}

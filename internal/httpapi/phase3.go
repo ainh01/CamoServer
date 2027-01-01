@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("GET /api/v3/runner-proxy-slots", a.listRunnerProxySlots)
 	mux.HandleFunc("PUT /api/v3/runner-proxy-slots/{slot}", a.saveRunnerProxySlot)
 	mux.HandleFunc("POST /api/v3/runner-proxy-slots/{slot}/load", a.loadRunnerProxySlot)
+	mux.HandleFunc("POST /api/v3/runner-proxies/split", a.splitRunnerProxies)
 	mux.HandleFunc("GET /api/v3/runners/{id}/snapshot", a.runnerSnapshot)
 	mux.HandleFunc("POST /api/v3/runners/{id}/config", a.submitRunnerConfig)
 	mux.HandleFunc("PUT /api/v3/runners/{id}", a.updateRunner)
@@ -157,6 +159,56 @@ func (a *phase3API) saveRunnerProxySlot(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, item)
 }
 
+type runnerProxyApplySummary struct {
+	applied   int
+	unchanged int
+	failed    int
+	failures  []string
+}
+
+func (a *phase3API) applyRunnerProxyTargets(ctx context.Context, targets []phase3.RunnerProxyTarget) runnerProxyApplySummary {
+	out := runnerProxyApplySummary{failures: []string{}}
+	for _, target := range targets {
+		label := target.Name
+		if label == "" {
+			label = target.RunnerID.String()
+		}
+		snap, err := a.store.RunnerSnapshot(ctx, target.RunnerID)
+		if err != nil {
+			out.failed++
+			out.failures = append(out.failures, fmt.Sprintf("%s: %s", label, err.Error()))
+			continue
+		}
+		if slices.Equal(snap.Config.Proxies, target.Proxies) {
+			out.unchanged++
+			continue
+		}
+		op, _, err := a.store.SubmitRunnerConfig(ctx, target.RunnerID, snap.ConfigRevision, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, "board")
+		if errors.Is(err, phase3.ErrConfigSyncUnsupported) {
+			if _, updateErr := a.store.UpdateRunnerConfig(ctx, target.RunnerID, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, true); updateErr != nil {
+				out.failed++
+				out.failures = append(out.failures, fmt.Sprintf("%s: %s", label, updateErr.Error()))
+				continue
+			}
+			out.applied++
+			continue
+		}
+		if err != nil {
+			out.failed++
+			out.failures = append(out.failures, fmt.Sprintf("%s: %s", label, err.Error()))
+			continue
+		}
+		if !a.websocket.SendConfigApply(op) {
+			_, _ = a.store.FailRunnerConfig(ctx, target.RunnerID, op.ID, "runner disconnected before configuration could be applied")
+			out.failed++
+			out.failures = append(out.failures, fmt.Sprintf("%s: runner disconnected before configuration could be applied", label))
+			continue
+		}
+		out.applied++
+	}
+	return out
+}
+
 func (a *phase3API) loadRunnerProxySlot(w http.ResponseWriter, r *http.Request) {
 	slot, ok := runnerProxySlotNumber(w, r)
 	if !ok {
@@ -171,49 +223,49 @@ func (a *phase3API) loadRunnerProxySlot(w http.ResponseWriter, r *http.Request) 
 		storeError(w, err)
 		return
 	}
-	applied, unchanged, failed := 0, 0, 0
-	failures := []string{}
-	for _, target := range targets {
-		label := target.Name
-		if label == "" {
-			label = target.RunnerID.String()
-		}
-		snap, err := a.store.RunnerSnapshot(r.Context(), target.RunnerID)
-		if err != nil {
-			failed++
-			failures = append(failures, fmt.Sprintf("%s: %s", label, err.Error()))
-			continue
-		}
-		if slices.Equal(snap.Config.Proxies, target.Proxies) {
-			unchanged++
-			continue
-		}
-		op, _, err := a.store.SubmitRunnerConfig(r.Context(), target.RunnerID, snap.ConfigRevision, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, "board")
-		if errors.Is(err, phase3.ErrConfigSyncUnsupported) {
-			if _, updateErr := a.store.UpdateRunnerConfig(r.Context(), target.RunnerID, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, true); updateErr != nil {
-				failed++
-				failures = append(failures, fmt.Sprintf("%s: %s", label, updateErr.Error()))
-				continue
-			}
-			applied++
-			continue
-		}
-		if err != nil {
-			failed++
-			failures = append(failures, fmt.Sprintf("%s: %s", label, err.Error()))
-			continue
-		}
-		if !a.websocket.SendConfigApply(op) {
-			_, _ = a.store.FailRunnerConfig(r.Context(), target.RunnerID, op.ID, "runner disconnected before configuration could be applied")
-			failed++
-			failures = append(failures, fmt.Sprintf("%s: runner disconnected before configuration could be applied", label))
-			continue
-		}
-		applied++
+	summary := a.applyRunnerProxyTargets(r.Context(), targets)
+	result := map[string]any{"slot": slot, "applied": summary.applied, "unchanged": summary.unchanged, "failed": summary.failed}
+	if len(summary.failures) > 0 {
+		result["errors"] = summary.failures
 	}
-	result := map[string]any{"slot": slot, "applied": applied, "unchanged": unchanged, "failed": failed}
-	if len(failures) > 0 {
-		result["errors"] = failures
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (a *phase3API) splitRunnerProxies(w http.ResponseWriter, r *http.Request) {
+	var in phase3RunnerProxiesInput
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Text == nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "text is required")
+		return
+	}
+	proxies, err := phase3.ParseRunnerProxies(*in.Text)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_runner", err.Error())
+		return
+	}
+	if len(proxies) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_runner", "at least one proxy is required")
+		return
+	}
+	targets, err := a.store.ConnectedRunnerProxyTargets(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusConflict, "no_online_runners", "no Phase 3 runner is online")
+		return
+	}
+	parts := phase3.SplitRunnerProxies(proxies, len(targets))
+	for i := range targets {
+		targets[i].Proxies = parts[i]
+	}
+	summary := a.applyRunnerProxyTargets(r.Context(), targets)
+	result := map[string]any{"runners": len(targets), "proxies": len(proxies), "applied": summary.applied, "unchanged": summary.unchanged, "failed": summary.failed}
+	if len(summary.failures) > 0 {
+		result["errors"] = summary.failures
 	}
 	writeJSON(w, http.StatusOK, result)
 }
