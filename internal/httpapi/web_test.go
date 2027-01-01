@@ -182,7 +182,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"<h2>Google mail</h2>",
 		"<h2>Acc Phase 2</h2>",
 		"<h2 title=\"Số tài khoản Roblox state=harvested",
-		"job lỗi sau 50 lần không tự retry nữa",
+		"job lỗi sau 200 lần không tự retry nữa",
 		"không còn tính vào mục tiêu Phase 3",
 		"id=\"mb-proxy-backup\"",
 		"id=\"mb-proxy-load\"",

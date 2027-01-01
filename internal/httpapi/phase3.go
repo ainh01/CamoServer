@@ -69,7 +69,7 @@ func (a *phase3API) maxAttempts(in phase3JobInput) (int, bool) {
 	if in.MaxAttempts == nil {
 		return phase3.DefaultMaxAttempts, true
 	}
-	if *in.MaxAttempts < 1 || *in.MaxAttempts > 100 {
+	if *in.MaxAttempts < 1 || *in.MaxAttempts > 200 {
 		return 0, false
 	}
 	return *in.MaxAttempts, true
@@ -556,7 +556,7 @@ func (a *phase3API) createJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	maxAttempts, ok := a.maxAttempts(in)
 	if !ok {
-		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 100")
+		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 200")
 		return
 	}
 	limit, ok := a.importLimit(in)
@@ -585,7 +585,7 @@ func (a *phase3API) copyConsistent(w http.ResponseWriter, r *http.Request) {
 	}
 	maxAttempts, ok := a.maxAttempts(in)
 	if !ok {
-		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 100")
+		writeError(w, 400, "invalid_max_attempts", "max_attempts must be between 1 and 200")
 		return
 	}
 	limit, ok := a.importLimit(in)

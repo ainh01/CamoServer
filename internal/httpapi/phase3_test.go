@@ -1396,9 +1396,15 @@ func TestPhase3DefaultMaxAttempts(t *testing.T) {
 		t.Fatalf("expected 2 queued jobs, got %d", len(queued))
 	}
 	for _, job := range queued {
-		if job["max_attempts"].(float64) != 50 {
-			t.Fatalf("default max_attempts=%v, want 50: %#v", job["max_attempts"], job)
+		if job["max_attempts"].(float64) != 200 {
+			t.Fatalf("default max_attempts=%v, want 200: %#v", job["max_attempts"], job)
 		}
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/jobs", map[string]any{"text": "u:p:cookie_max_200", "max_attempts": 200}); code != http.StatusCreated {
+		t.Fatalf("max_attempts 200 should be accepted: %d %s", code, body)
+	}
+	if code, _ = p3Create(t, env, "u:p:cookie_max_201", 201); code != http.StatusBadRequest {
+		t.Fatalf("max_attempts 201 should 400: %d", code)
 	}
 }
 

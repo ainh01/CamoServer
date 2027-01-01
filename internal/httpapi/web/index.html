@@ -672,7 +672,7 @@
                 </div>
                 <label class="mb-threshold">
                     <span>Tự reg ở ngưỡng:</span>
-                    <input id="mb-phase3-target" type="number" min="0" step="1" value="100" inputmode="numeric" aria-label="Tự reg ở ngưỡng" title="Khi số tài khoản Roblox harvested chưa lưu trữ (state=harvested, deleted_at IS NULL — đúng số đang hiển thị ở trên) cộng với job Phase 3 đã copy đang queued/assigned/running thấp hơn ngưỡng này, server tự copy tài khoản consistent thành job Phase 3 cho đúng phần thiếu (max_attempts=50, tự retry tối đa 50 lần; job lỗi sau 50 lần không tự retry nữa). Nếu số trên đã cao hơn ngưỡng thì không tạo thêm. Download lưu trữ acc harvested đã tải nên số harvested giảm. Không tạo job khi queue đang Pause. 0 = tắt.">
+                    <input id="mb-phase3-target" type="number" min="0" step="1" value="100" inputmode="numeric" aria-label="Tự reg ở ngưỡng" title="Khi số tài khoản Roblox harvested chưa lưu trữ (state=harvested, deleted_at IS NULL — đúng số đang hiển thị ở trên) cộng với job Phase 3 đã copy đang queued/assigned/running thấp hơn ngưỡng này, server tự copy tài khoản consistent thành job Phase 3 cho đúng phần thiếu (max_attempts=200, tự retry tối đa 200 lần; job lỗi sau 200 lần không tự retry nữa). Nếu số trên đã cao hơn ngưỡng thì không tạo thêm. Download lưu trữ acc harvested đã tải nên số harvested giảm. Không tạo job khi queue đang Pause. 0 = tắt.">
                 </label>
             </div>
         </div>

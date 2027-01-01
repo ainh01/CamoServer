@@ -22,7 +22,7 @@ import (
 
 const MaxImportAccounts = 100000
 const MaxRunnerProxies = 100000
-const DefaultMaxAttempts = 50
+const DefaultMaxAttempts = 200
 const queueCapacityFactor = 3
 
 const (
