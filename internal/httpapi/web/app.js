@@ -105,6 +105,20 @@ function toast(message, bad = false) {
     }, 4200);
 }
 
+let confirmResolve = null;
+
+function confirmAction(message) {
+    const dialog = $("confirm-dialog");
+    if (!dialog || typeof dialog.showModal !== "function") return Promise.resolve(window.confirm(message));
+    $("confirm-dialog-message").textContent = message;
+    dialog.returnValue = "";
+    return new Promise((resolve) => {
+        if (confirmResolve) confirmResolve(false);
+        confirmResolve = resolve;
+        dialog.showModal();
+    });
+}
+
 function fmtTime(value) {
     if (!value) return "—";
     const date = new Date(value);
@@ -509,7 +523,7 @@ async function submitLoop(event) {
 }
 
 async function stopLoop(id) {
-    if (!confirm("Stop this loop? No new jobs will be added. Jobs already created keep running.")) return;
+    if (!(await confirmAction("Stop this loop? No new jobs will be added. Jobs already created keep running."))) return;
     try {
         await api(`/api/v1/loops/${id}/stop`, { method: "POST" });
         toast("Loop stopped.");
@@ -702,7 +716,7 @@ function kvItem(label, value) {
 }
 
 async function cancelJob(id) {
-    if (!confirm("Cancel this job? A running browser will be stopped.")) return;
+    if (!(await confirmAction("Cancel this job? A running browser will be stopped."))) return;
     try {
         await api(`/api/v1/jobs/${id}/cancel`, { method: "POST" });
         toast("Cancel requested.");
@@ -1107,7 +1121,7 @@ function bindRobloxExport() {
     };
     archiveLoad.addEventListener("click", () => loadArchive());
     archiveClean.addEventListener("click", async () => {
-        if (!confirm("Clear the cookie stored on every archived Roblox account? Rows and usernames are kept. Active accounts are not changed.")) return;
+        if (!(await confirmAction("Clear the cookie stored on every archived Roblox account? Rows and usernames are kept. Active accounts are not changed."))) return;
         archiveClean.disabled = true;
         archiveMsg.textContent = "Cleaning archived cookies…";
         archiveMsg.className = "inline-msg";
@@ -1129,7 +1143,7 @@ function bindRobloxExport() {
 }
 
 async function archiveItem(collection, id, currentlyArchived) {
-    if (!currentlyArchived && !confirm("Archive this record? You can restore it later.")) return;
+    if (!currentlyArchived && !(await confirmAction("Archive this record? You can restore it later."))) return;
     try {
         await api(`/api/v1/${collection}/${id}${currentlyArchived ? "/restore" : ""}`, {
             method: currentlyArchived ? "POST" : "DELETE",
@@ -1236,7 +1250,7 @@ async function bindBulk(cfg) {
         const msg = $(cfg.msg);
         const errors = $(cfg.errors);
         const load = $(cfg.load);
-        if (textarea.value.trim() && !confirm("Replace the current box with every stored row?")) return;
+        if (textarea.value.trim() && !(await confirmAction("Replace the current box with every stored row?"))) return;
         load.disabled = true;
         msg.textContent = "Loading…";
         msg.className = "inline-msg";
@@ -1389,7 +1403,10 @@ function wire() {
     bindRobloxExport();
 
     $("clean-jobs").addEventListener("click", async () => {
-        if (!confirm("Delete all succeeded, failed, and canceled jobs and their logs? This cannot be undone. Queued, assigned, and running jobs are kept.")) return;
+        const button = $("clean-jobs");
+        if (button.disabled) return;
+        if (!(await confirmAction("Delete all succeeded, failed, and canceled jobs and their logs? This cannot be undone. Queued, assigned, and running jobs are kept."))) return;
+        button.disabled = true;
         try {
             const { data } = await api("/api/v1/jobs/clean-done", { method: "POST" });
             const detailDone = state.detailJob && ["succeeded", "failed", "canceled"].includes(state.detailJob.state);
@@ -1403,11 +1420,13 @@ function wire() {
             await fetchAll();
         } catch (error) {
             toast(error.message, true);
+        } finally {
+            button.disabled = false;
         }
     });
 
     $("empty-proxies").addEventListener("click", async () => {
-        if (!confirm("Archive every active proxy? Archived proxies are not used by new jobs; restore them from Show archived.")) return;
+        if (!(await confirmAction("Archive every active proxy? Archived proxies are not used by new jobs; restore them from Show archived."))) return;
         try {
             const { data } = await api("/api/v1/proxies/empty", { method: "POST" });
             toast(`Archived ${data.archived || 0} proxies.`);
@@ -1418,7 +1437,7 @@ function wire() {
     });
 
     $("empty-google").addEventListener("click", async () => {
-        if (!confirm("Archive every active Google account? Archived accounts are not used by new jobs; restore them from Show archived. Running jobs keep their account.")) return;
+        if (!(await confirmAction("Archive every active Google account? Archived accounts are not used by new jobs; restore them from Show archived. Running jobs keep their account."))) return;
         try {
             const { data } = await api("/api/v1/google-accounts/empty", { method: "POST" });
             resetGooglePager();
@@ -1430,7 +1449,7 @@ function wire() {
     });
 
     $("clear-runners").addEventListener("click", async () => {
-        if (!confirm("Remove all disconnected runners from this list? Their job history is kept.")) return;
+        if (!(await confirmAction("Remove all disconnected runners from this list? Their job history is kept."))) return;
         try {
             const { data } = await api("/api/v1/runners/clear-disconnected", { method: "POST" });
             toast(`Cleared ${data.cleared || 0} disconnected runner${data.cleared === 1 ? "" : "s"}.`);
@@ -1439,6 +1458,20 @@ function wire() {
             toast(error.message, true);
         }
     });
+
+    const confirmDialog = $("confirm-dialog");
+    if (confirmDialog) {
+        confirmDialog.addEventListener("close", () => {
+            const resolve = confirmResolve;
+            confirmResolve = null;
+            const confirmed = confirmDialog.returnValue === "confirm";
+            confirmDialog.returnValue = "";
+            if (resolve) resolve(confirmed);
+        });
+        confirmDialog.addEventListener("click", (event) => {
+            if (event.target === confirmDialog) confirmDialog.close("cancel");
+        });
+    }
 
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") fetchAll();

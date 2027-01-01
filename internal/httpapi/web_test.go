@@ -189,6 +189,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"id=\"mb-proxy-split\"",
 		"id=\"mb-proxy-slot-dialog\"",
 		"id=\"mb-proxy-split-dialog\"",
+		"id=\"confirm-dialog\"",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)

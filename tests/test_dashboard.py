@@ -28,6 +28,7 @@ class Dashboard(unittest.TestCase):
         self.phase3_paused = False
         self.phase3_total = 2
         self.phase3_clean_requests = 0
+        self.clean_requests = 0
         self.phase3_queue_requests = []
         self.phase3_delayed_route = None
         self.phase3_delayed_id = ''
@@ -92,6 +93,9 @@ class Dashboard(unittest.TestCase):
             self.phase3_clean_requests += 1
             self.phase3_total = 0
             route.fulfill(status=200, json={'cleaned': 2})
+        elif path == 'api/v1/jobs/clean-done':
+            self.clean_requests += 1
+            route.fulfill(status=200, json={'cleaned': 3})
         elif path == 'api/v3/jobs/export':
             self.phase3_export = True
             route.fulfill(status=200, content_type='text/plain', body='p3-user:p3-pass:p3-cookie\n')
@@ -249,7 +253,8 @@ class Dashboard(unittest.TestCase):
         expect(page.locator('#p3-jobs-body')).to_contain_text('p3-user')
         expect(page.locator('#p3-jobs-body')).to_contain_text('1/3')
         expect(page.locator('#p3-jobs-body')).to_contain_text('p3-machine')
-        expect(page.locator('#p3-runners-body')).to_contain_text('1 of 4')
+        expect(page.locator('#p3-runners-body')).to_contain_text('p3-machine')
+        expect(page.locator('#p3-runners-body')).to_contain_text('Sẵn sàng')
         self.assertEqual(page.locator('#p3-text').count(), 0)
         self.assertEqual(page.locator('#p3-submit').count(), 0)
         self.assertTrue(any(q.get('limit') == ['100'] and q.get('offset') == ['0'] for q in self.phase3_requests))
@@ -284,13 +289,13 @@ class Dashboard(unittest.TestCase):
         page.click('#p3-pause')
         expect(page.locator('#p3-pause')).to_have_text('Pause queue')
         self.assertEqual(self.phase3_queue_requests, ['api/v3/queue/pause', 'api/v3/queue/resume'])
-        page.once('dialog', lambda dialog: dialog.accept())
         with page.expect_request(
             lambda request: request.url.endswith('/api/v3/jobs/clean-done') and request.method == 'POST'
         ):
             page.click('#p3-clean')
-        self.assertEqual(self.phase3_clean_requests, 1)
+            page.click('#confirm-dialog-ok')
         expect(page.locator('#toast')).to_contain_text('Cleaned 2')
+        self.assertEqual(self.phase3_clean_requests, 1)
         with page.expect_download() as download_info:
             page.click('#p3-export')
         self.assertEqual(download_info.value.suggested_filename, 'phase3-succeeded.txt')
@@ -381,12 +386,28 @@ class Dashboard(unittest.TestCase):
         page = self.page
         page.click('[data-page=google]')
         expect(page.locator('#page-google')).to_be_visible()
-        page.once('dialog', lambda dialog: dialog.accept())
         with page.expect_request(
             lambda request: request.url.endswith('/api/v1/google-accounts/empty') and request.method == 'POST'
         ):
             page.click('#empty-google')
+            page.click('#confirm-dialog-ok')
         expect(page.locator('#toast')).to_contain_text('Archived')
+
+    def test_clean_jobs_uses_in_page_confirmation(self):
+        page = self.page
+        page.click('[data-page=jobs]')
+        page.click('#clean-jobs')
+        expect(page.locator('#confirm-dialog')).to_be_visible()
+        page.click('#confirm-dialog-cancel')
+        expect(page.locator('#confirm-dialog')).to_be_hidden()
+        self.assertEqual(self.clean_requests, 0)
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v1/jobs/clean-done') and request.method == 'POST'
+        ):
+            page.click('#clean-jobs')
+            page.click('#confirm-dialog-ok')
+        expect(page.locator('#toast')).to_contain_text('Cleaned 3')
+        self.assertEqual(self.clean_requests, 1)
 
     def test_failed_refresh(self):
         self.failed = True

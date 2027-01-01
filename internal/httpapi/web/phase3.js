@@ -374,7 +374,7 @@
     }
 
     async function p3Cancel(id) {
-        if (!confirm("Cancel this job?")) return;
+        if (!(await confirmAction("Cancel this job?"))) return;
         try {
             await p3Api(`/jobs/${id}/cancel`, { method: "POST" });
             toast("Job canceled.");
@@ -395,7 +395,7 @@
     }
 
     async function p3Delete(id) {
-        if (!confirm("Delete this job and its events? This cannot be undone.")) return;
+        if (!(await confirmAction("Delete this job and its events? This cannot be undone."))) return;
         try {
             await p3Api(`/jobs/${id}`, { method: "DELETE" });
             if (p3.detailId === id) {
@@ -413,7 +413,7 @@
     }
 
     async function p3Clean() {
-        if (!confirm("Delete all succeeded, failed and canceled Phase 3 jobs? This cannot be undone. Queued and active jobs are kept.")) return;
+        if (!(await confirmAction("Delete all succeeded, failed and canceled Phase 3 jobs? This cannot be undone. Queued and active jobs are kept."))) return;
         try {
             const { data } = await p3Api("/jobs/clean-done", { method: "POST" });
             if (p3.detailJob && ["succeeded", "failed", "canceled"].includes(p3.detailJob.state)) {
@@ -435,7 +435,7 @@
     async function p3CancelAll() {
         const button = $("p3-cancel-all");
         if (!button || button.disabled) return;
-        if (!confirm("Cancel all queued and running Phase 3 jobs?")) return;
+        if (!(await confirmAction("Cancel all queued and running Phase 3 jobs?"))) return;
         button.disabled = true;
         try {
             const { data } = await p3Api("/jobs/cancel-all", { method: "POST" });

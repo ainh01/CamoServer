@@ -884,6 +884,38 @@ textarea {
     font-size: 11px;
 }
 
+.confirm-dialog {
+    width: min(460px, calc(100vw - 32px));
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 0;
+    background: var(--panel);
+    color: var(--text);
+}
+
+.confirm-dialog::backdrop {
+    background: rgb(0 0 0 / 70%);
+}
+
+.confirm-dialog form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 20px;
+}
+
+.confirm-dialog p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.confirm-dialog-actions {
+    justify-content: flex-end;
+    margin-top: 2px;
+}
+
 .toast {
     position: fixed;
     left: 50%;

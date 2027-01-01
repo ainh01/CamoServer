@@ -766,6 +766,17 @@
     </form>
 </dialog>
 
+<dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <form method="dialog">
+        <h2 id="confirm-dialog-title">Confirm</h2>
+        <p id="confirm-dialog-message"></p>
+        <div class="form-actions confirm-dialog-actions">
+            <button class="btn secondary" value="cancel" id="confirm-dialog-cancel">Cancel</button>
+            <button class="btn primary" value="confirm" id="confirm-dialog-ok">Confirm</button>
+        </div>
+    </form>
+</dialog>
+
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 <script src="/app.js"></script>
 <script src="/phase3.js"></script>
