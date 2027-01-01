@@ -328,7 +328,9 @@ change the configuration revision.
 The live-sync tables and `config_revision` are added by migration
 `021_phase3_runner_config_sync.sql` (additive only). The five fixed proxy
 backup slots are added by `027_phase3_runner_proxy_slots.sql`. Cleanup indexes
-for terminal jobs and artifacts are added by `028_clean_done_indexes.sql`.
+for terminal jobs and artifacts are added by `028_clean_done_indexes.sql`;
+`029_job_events_attempt_index.sql` indexes the `job_events.attempt_id` foreign
+key so deleting job attempts does not rescan the full events table per attempt.
 
 ## API
 

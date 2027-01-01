@@ -211,6 +211,16 @@ func TestDownloadLinks(t *testing.T) {
 
 func TestCleanDoneJobs(t *testing.T) {
 	st := testStore(t)
+	var attemptIndex bool
+	if err := st.DB.QueryRow(context.Background(), `SELECT EXISTS (
+		SELECT 1 FROM pg_indexes
+		WHERE schemaname=current_schema() AND tablename='job_events' AND indexname='job_events_attempt_idx'
+	)`).Scan(&attemptIndex); err != nil {
+		t.Fatal(err)
+	}
+	if !attemptIndex {
+		t.Fatal("job_events.attempt_id index is required for job_attempts foreign-key checks during cleanup")
+	}
 	server := httptest.NewServer(httpapi.New(st, nil, nil))
 	defer server.Close()
 	ctx := context.Background()
