@@ -321,12 +321,23 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 	if state != "queued" && state != "assigned" && state != "running" {
 		return CancelTarget{}, ErrNotFound
 	}
+	target, err := cancelJobTx(ctx, tx, id, typ, state, runner, attempt, session, google)
+	if err != nil {
+		return CancelTarget{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CancelTarget{}, err
+	}
+	return target, nil
+}
+
+func cancelJobTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, typ, state string, runner, attempt, session, google *uuid.UUID) (CancelTarget, error) {
 	target := CancelTarget{RunnerID: runner, AttemptID: attempt}
 	if state == "queued" {
 		if _, err := tx.Exec(ctx, `UPDATE jobs SET state='canceled',cancel_requested=true,finished_at=now() WHERE id=$1`, id); err != nil {
 			return CancelTarget{}, err
 		}
-		return target, tx.Commit(ctx)
+		return target, nil
 	}
 	if attempt != nil {
 		if _, err := tx.Exec(ctx, `UPDATE job_attempts SET state='canceled',finished_at=now() WHERE id=$1 AND state IN ('assigned','running')`, *attempt); err != nil {
@@ -346,10 +357,66 @@ func (s *Store) CancelJob(ctx context.Context, id uuid.UUID) (CancelTarget, erro
 			return CancelTarget{}, err
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return CancelTarget{}, err
-	}
 	return target, nil
+}
+
+type CancelAllJobTarget struct {
+	JobID     uuid.UUID
+	RunnerID  *uuid.UUID
+	AttemptID *uuid.UUID
+}
+
+type CancelAllJobResult struct {
+	Canceled int
+	Targets  []CancelAllJobTarget
+}
+
+func (s *Store) CancelAllJobs(ctx context.Context) (CancelAllJobResult, error) {
+	tx, err := s.DB.Begin(ctx)
+	if err != nil {
+		return CancelAllJobResult{}, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `SELECT id,type,state,runner_id,active_attempt_id,session_id,google_account_id FROM jobs WHERE state IN ('queued','assigned','running') ORDER BY created_at,id FOR UPDATE`)
+	if err != nil {
+		return CancelAllJobResult{}, err
+	}
+	type activeJob struct {
+		id      uuid.UUID
+		typ     string
+		state   string
+		runner  *uuid.UUID
+		attempt *uuid.UUID
+		session *uuid.UUID
+		google  *uuid.UUID
+	}
+	var jobs []activeJob
+	for rows.Next() {
+		var item activeJob
+		if err := rows.Scan(&item.id, &item.typ, &item.state, &item.runner, &item.attempt, &item.session, &item.google); err != nil {
+			rows.Close()
+			return CancelAllJobResult{}, err
+		}
+		jobs = append(jobs, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return CancelAllJobResult{}, err
+	}
+	rows.Close()
+	result := CancelAllJobResult{}
+	for _, item := range jobs {
+		target, err := cancelJobTx(ctx, tx, item.id, item.typ, item.state, item.runner, item.attempt, item.session, item.google)
+		if err != nil {
+			return CancelAllJobResult{}, err
+		}
+		result.Canceled++
+		result.Targets = append(result.Targets, CancelAllJobTarget{JobID: item.id, RunnerID: target.RunnerID, AttemptID: target.AttemptID})
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CancelAllJobResult{}, err
+	}
+	return result, nil
 }
 
 func (s *Store) Lease(ctx context.Context, runnerID uuid.UUID) (Assignment, error) {

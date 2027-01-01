@@ -94,7 +94,8 @@ everyday workflow without using the API directly:
   birthday; a blank year defaults to 2008 and blank month and day are random.
   The Roblox API request always sends gender 3.
   **Clean done jobs** removes succeeded, failed and canceled job history and
-  its logs; active jobs are kept.
+  its logs; active jobs are kept. **Cancel all** cancels every queued, assigned
+  and running job; finished jobs are kept.
 - **Looping** repeats **Phase 1 + Phase 2 (no harvest)** on a fixed set of
   Google accounts. Choose how many jobs each cycle adds, the runner (Automatic
   or a specific runner) and the interval in minutes (default 30). The loop takes
@@ -475,6 +476,7 @@ slots are fixed; only the download and guide URLs can change.
 | `POST` | `/api/v1/jobs/{id}/cancel` | Cancel a queued, assigned or running job |
 | `GET` | `/api/v1/jobs/{id}/events` | Recorded runner events for the job |
 | `POST` | `/api/v1/jobs/clean-done` | Delete succeeded, failed and canceled jobs, attempts, events and artifacts |
+| `POST` | `/api/v1/jobs/cancel-all` | Cancel all queued, assigned and running jobs |
 
 HTTP job creation, list and detail responses omit payloads and results but keep
 the error code and message so a failed job explains itself. Event responses keep

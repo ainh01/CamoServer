@@ -21,6 +21,7 @@ func (a *API) jobRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/jobs", a.createJob)
 	mux.HandleFunc("GET /api/v1/jobs", a.listJobs)
 	mux.HandleFunc("POST /api/v1/jobs/clean-done", a.cleanDoneJobs)
+	mux.HandleFunc("POST /api/v1/jobs/cancel-all", a.cancelAllJobs)
 	mux.HandleFunc("GET /api/v1/jobs/{id}", a.getJob)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/cancel", a.cancelJob)
 	mux.HandleFunc("GET /api/v1/jobs/{id}/events", a.jobEvents)
@@ -158,6 +159,20 @@ func (a *API) cleanDoneJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cleaned": cleaned})
+}
+
+func (a *API) cancelAllJobs(w http.ResponseWriter, r *http.Request) {
+	result, err := a.store.CancelAllJobs(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	for _, target := range result.Targets {
+		if target.RunnerID != nil && target.AttemptID != nil {
+			a.websocket.Cancel(target.JobID, *target.RunnerID, *target.AttemptID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"canceled": result.Canceled})
 }
 
 func (a *API) clearDisconnectedRunners(w http.ResponseWriter, r *http.Request) {

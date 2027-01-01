@@ -1428,6 +1428,27 @@ function wire() {
         }
     });
 
+    $("cancel-all-jobs").addEventListener("click", async () => {
+        const button = $("cancel-all-jobs");
+        if (button.disabled) return;
+        if (!(await confirmAction("Cancel all queued, assigned, and running jobs? Finished jobs are kept."))) return;
+        const label = button.textContent;
+        button.disabled = true;
+        button.textContent = "Canceling…";
+        try {
+            const { data } = await api("/api/v1/jobs/cancel-all", { method: "POST" });
+            const canceled = Number(data && data.canceled) || 0;
+            toast(canceled ? `Canceled ${canceled.toLocaleString()} job${canceled === 1 ? "" : "s"}.` : "No active jobs to cancel.");
+            await fetchAll();
+            if (state.detailJobId) await loadDetail();
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            button.textContent = label;
+            button.disabled = false;
+        }
+    });
+
     $("empty-proxies").addEventListener("click", async () => {
         if (!(await confirmAction("Archive every active proxy? Archived proxies are not used by new jobs; restore them from Show archived."))) return;
         try {

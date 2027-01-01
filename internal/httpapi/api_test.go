@@ -306,6 +306,63 @@ func TestCleanDoneJobsMultipleBatches(t *testing.T) {
 	}
 }
 
+func TestCancelAllJobs(t *testing.T) {
+	st := testStore(t)
+	hub := runnerhub.New()
+	ws := runnerhub.NewService(st, hub)
+	server := httptest.NewServer(httpapi.New(st, hub, ws))
+	defer server.Close()
+	ctx := context.Background()
+	runnerID := uuid.New()
+	if err := st.RunnerHello(ctx, runnerID, "cancel-runner", "linux", "dev", 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ctx, `UPDATE runners SET active_slots=2 WHERE id=$1`, runnerID); err != nil {
+		t.Fatal(err)
+	}
+	queuedID, runningID, doneID, attemptID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if _, err := st.DB.Exec(ctx, `INSERT INTO jobs(id,type,state,payload) VALUES
+		($1,'phase2','queued','{}'),
+		($2,'phase1','running','{}'),
+		($3,'phase1','succeeded','{}')`, queuedID, runningID, doneID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ctx, `UPDATE jobs SET runner_id=$2,active_attempt_id=$3,attempt_number=1,started_at=now(),lease_expires_at=now()+interval '5 minutes' WHERE id=$1`, runningID, runnerID, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ctx, `INSERT INTO job_attempts(id,job_id,runner_id,number,state) VALUES($1,$2,$3,1,'running')`, attemptID, runningID, runnerID); err != nil {
+		t.Fatal(err)
+	}
+	var canceled struct {
+		Canceled int `json:"canceled"`
+	}
+	if code := postJSON(t, server.URL+"/api/v1/jobs/cancel-all", map[string]any{}, &canceled); code != http.StatusOK || canceled.Canceled != 2 {
+		t.Fatalf("cancel all jobs: %d %#v", code, canceled)
+	}
+	var queuedState, runningState, doneState, attemptState string
+	var queuedCanceled, queuedFinished bool
+	if err := st.DB.QueryRow(ctx, `SELECT state,cancel_requested,finished_at IS NOT NULL FROM jobs WHERE id=$1`, queuedID).Scan(&queuedState, &queuedCanceled, &queuedFinished); err != nil || queuedState != "canceled" || !queuedCanceled || !queuedFinished {
+		t.Fatalf("queued job after cancel all: %s %v %v %v", queuedState, queuedCanceled, queuedFinished, err)
+	}
+	var activeAttempt *uuid.UUID
+	if err := st.DB.QueryRow(ctx, `SELECT state,active_attempt_id,finished_at IS NOT NULL FROM jobs WHERE id=$1`, runningID).Scan(&runningState, &activeAttempt, &queuedFinished); err != nil || runningState != "canceled" || activeAttempt != nil || !queuedFinished {
+		t.Fatalf("running job after cancel all: %s %v %v %v", runningState, activeAttempt, queuedFinished, err)
+	}
+	if err := st.DB.QueryRow(ctx, `SELECT state FROM job_attempts WHERE id=$1`, attemptID).Scan(&attemptState); err != nil || attemptState != "canceled" {
+		t.Fatalf("attempt after cancel all: %s %v", attemptState, err)
+	}
+	if err := st.DB.QueryRow(ctx, `SELECT state FROM jobs WHERE id=$1`, doneID).Scan(&doneState); err != nil || doneState != "succeeded" {
+		t.Fatalf("done job changed by cancel all: %s %v", doneState, err)
+	}
+	var activeSlots int
+	if err := st.DB.QueryRow(ctx, `SELECT active_slots FROM runners WHERE id=$1`, runnerID).Scan(&activeSlots); err != nil || activeSlots != 1 {
+		t.Fatalf("runner active slots after cancel all: %d %v", activeSlots, err)
+	}
+	if code := postJSON(t, server.URL+"/api/v1/jobs/cancel-all", map[string]any{}, &canceled); code != http.StatusOK || canceled.Canceled != 0 {
+		t.Fatalf("second cancel all jobs: %d %#v", code, canceled)
+	}
+}
+
 func TestGooglePageCursorAndSummary(t *testing.T) {
 	st := testStore(t)
 	server := httptest.NewServer(httpapi.New(st, nil, nil))

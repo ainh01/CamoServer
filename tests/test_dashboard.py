@@ -29,6 +29,7 @@ class Dashboard(unittest.TestCase):
         self.phase3_total = 2
         self.phase3_clean_requests = 0
         self.clean_requests = 0
+        self.cancel_all_requests = 0
         self.phase3_queue_requests = []
         self.phase3_delayed_route = None
         self.phase3_delayed_id = ''
@@ -96,6 +97,9 @@ class Dashboard(unittest.TestCase):
         elif path == 'api/v1/jobs/clean-done':
             self.clean_requests += 1
             route.fulfill(status=200, json={'cleaned': 3})
+        elif path == 'api/v1/jobs/cancel-all':
+            self.cancel_all_requests += 1
+            route.fulfill(status=200, json={'canceled': 2})
         elif path == 'api/v3/jobs/export':
             self.phase3_export = True
             route.fulfill(status=200, content_type='text/plain', body='p3-user:p3-pass:p3-cookie\n')
@@ -408,6 +412,22 @@ class Dashboard(unittest.TestCase):
             page.click('#confirm-dialog-ok')
         expect(page.locator('#toast')).to_contain_text('Cleaned 3')
         self.assertEqual(self.clean_requests, 1)
+
+    def test_cancel_all_jobs_uses_in_page_confirmation(self):
+        page = self.page
+        page.click('[data-page=jobs]')
+        page.click('#cancel-all-jobs')
+        expect(page.locator('#confirm-dialog')).to_be_visible()
+        page.click('#confirm-dialog-cancel')
+        expect(page.locator('#confirm-dialog')).to_be_hidden()
+        self.assertEqual(self.cancel_all_requests, 0)
+        with page.expect_request(
+            lambda request: request.url.endswith('/api/v1/jobs/cancel-all') and request.method == 'POST'
+        ):
+            page.click('#cancel-all-jobs')
+            page.click('#confirm-dialog-ok')
+        expect(page.locator('#toast')).to_contain_text('Canceled 2 jobs')
+        self.assertEqual(self.cancel_all_requests, 1)
 
     def test_failed_refresh(self):
         self.failed = True

@@ -190,6 +190,7 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"id=\"mb-proxy-slot-dialog\"",
 		"id=\"mb-proxy-split-dialog\"",
 		"id=\"confirm-dialog\"",
+		"id=\"cancel-all-jobs\"",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)
@@ -237,5 +238,8 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 	}
 	if !strings.Contains(read("/app.js"), "sortPhase3Runners") {
 		t.Error("app.js is missing the shared Phase 3 runner sort helper")
+	}
+	if !strings.Contains(read("/app.js"), "/api/v1/jobs/cancel-all") {
+		t.Error("app.js is missing the cancel all jobs action")
 	}
 }
