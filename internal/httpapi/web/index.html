@@ -612,6 +612,10 @@
         <div class="card">
             <div class="card-head">
                 <h2>Runners</h2>
+                <div class="mb-proxy-slot-head">
+                    <button class="btn secondary small" type="button" id="p3-proxy-backup">Backup proxy</button>
+                    <button class="btn secondary small" type="button" id="p3-proxy-load">Load proxy</button>
+                </div>
             </div>
             <div class="mb-runner-list" id="p3-runners-body"></div>
         </div>
@@ -680,6 +684,10 @@
             <section class="card mb-runner-card">
                 <div class="card-head">
                     <h2>Runner Phase 3</h2>
+                    <div class="mb-proxy-slot-head">
+                        <button class="btn secondary small" type="button" id="mb-proxy-backup">Backup proxy</button>
+                        <button class="btn secondary small" type="button" id="mb-proxy-load">Load proxy</button>
+                    </div>
                 </div>
                 <div class="mb-runner-list" id="mb-runners-phase3"></div>
             </section>
@@ -726,6 +734,17 @@
             <button class="btn secondary" type="button" id="mb-runner-reload" title="Tải lại cấu hình đã xác nhận trên server và bỏ bản nháp hiện tại">Reload</button>
             <button class="btn secondary" type="button" id="mb-runner-cancel">Cancel</button>
             <button class="btn primary" type="submit" id="mb-runner-save">Save</button>
+        </div>
+    </form>
+</dialog>
+
+<dialog class="mb-runner-dialog mb-proxy-slot-dialog" id="mb-proxy-slot-dialog" aria-labelledby="mb-proxy-slot-title">
+    <form method="dialog" id="mb-proxy-slot-form">
+        <h2 id="mb-proxy-slot-title">Backup proxy</h2>
+        <p class="muted mb-runner-meta" id="mb-proxy-slot-meta">—</p>
+        <div class="mb-proxy-slot-list" id="mb-proxy-slot-list"></div>
+        <div class="form-actions mb-runner-dialog-actions">
+            <button class="btn secondary" type="button" id="mb-proxy-slot-close">Close</button>
         </div>
     </form>
 </dialog>

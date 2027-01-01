@@ -103,7 +103,14 @@ One more button in the tab bar, one page, one script file. The page has:
   revision. The stored name is authoritative: a reconnect keeps it unless
   `runner.hello` sends `name_changed: true`, and `runner.welcome` returns the
   confirmed snapshot and name so the machine adopts them. The legacy
-  `PUT /api/v3/runners/{id}` remains an atomic direct edit.
+  `PUT /api/v3/runners/{id}` remains an atomic direct edit. **Backup proxy**
+  and **Load proxy** on the Master Board Phase 3 runner card and Phase 3 tab
+  Runners card use exactly five fixed global slots (no add/remove). Save
+  records the current proxy lists of connected Phase 3 runners only, never
+  Phase 2 or aggregate proxies; Load targets matching online Phase 3 runners,
+  restoring each proxy list through the revisioned config sync (or a direct
+  edit for a legacy Admin without `config_sync`) while leaving offline and
+  unbacked runners untouched.
 - **Download:** writes the `username:password:cookie` lines of the
   succeeded jobs that have not been downloaded yet to `phase3-succeeded.txt`,
   the format of `accounts.txt`, and moves their copied accounts to the
@@ -390,6 +397,9 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `PUT /api/v3/runners/{id}` | Legacy atomic edit: body `{name, state, workers, proxies?}`; bumps `config_revision` |
 | `GET /api/v3/runners/{id}/proxies` | Runner proxy list as text |
 | `PUT /api/v3/runners/{id}/proxies` | Replace the runner proxy list |
+| `GET /api/v3/runner-proxy-slots` | List the five fixed proxy backup slots with `saved_at`, `runner_count` and `proxy_count` |
+| `PUT /api/v3/runner-proxy-slots/{slot}` | Save the current proxies of connected Phase 3 runners into slot `1-5` |
+| `POST /api/v3/runner-proxy-slots/{slot}/load` | Restore the slot to matching online Phase 3 runners; returns `{slot, applied, unchanged, failed, errors?}` |
 | `GET /api/v3/events` | SSE stream of snapshot changes: initial `event: snapshot` `{seq, snapshot}` per runner, then one per change; 15-second keepalive comments |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
 | `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `max_attempts` defaults to 20; `limit` caps the non-empty rows processed (0 or omitted means all); lines past the queue cap are counted as ignored; returns inserted, duplicates, ignored and rejected lines |
@@ -420,10 +430,12 @@ The queue pause gate is server-side and does not cancel or interrupt attempts al
 - `internal/store/migrations/020_phase3_runner_workers.sql`,
   `021_phase3_runner_config_sync.sql`,
   `022_phase3_default_attempts.sql`, `023_phase3_default_attempts_5.sql`,
-  `024_masterboard_cost_optimized.sql`, `025_runner_error_name.sql` and
-  `026_phase3_default_attempts_20.sql`: worker limit `1-10`, revisioned live
+  `024_masterboard_cost_optimized.sql`, `025_runner_error_name.sql`,
+  `026_phase3_default_attempts_20.sql` and
+  `027_phase3_runner_proxy_slots.sql`: worker limit `1-10`, revisioned live
   configuration sync (`config_revision`, `runner_config_operations`),
-  `max_attempts` default 20 and the default-on `cost_optimized` setting.
+  `max_attempts` default 20, the default-on `cost_optimized` setting and the
+  five fixed Phase 3 proxy backup slots.
 - `internal/phase3/store.go`, `internal/phase3/configsync.go`,
   `internal/phase3/events.go`: the Phase 3 store operations, revisioned
   snapshots/operations and the event broker.

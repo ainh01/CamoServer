@@ -3,7 +3,10 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +25,9 @@ func Phase3Routes(s *phase3.Store, hub *runnerhub.Hub) http.Handler {
 	mux.HandleFunc("POST /api/v3/queue/resume", a.resumeQueue)
 	mux.HandleFunc("GET /api/v3/events", a.events)
 	mux.HandleFunc("GET /api/v3/runners", a.listRunners)
+	mux.HandleFunc("GET /api/v3/runner-proxy-slots", a.listRunnerProxySlots)
+	mux.HandleFunc("PUT /api/v3/runner-proxy-slots/{slot}", a.saveRunnerProxySlot)
+	mux.HandleFunc("POST /api/v3/runner-proxy-slots/{slot}/load", a.loadRunnerProxySlot)
 	mux.HandleFunc("GET /api/v3/runners/{id}/snapshot", a.runnerSnapshot)
 	mux.HandleFunc("POST /api/v3/runners/{id}/config", a.submitRunnerConfig)
 	mux.HandleFunc("PUT /api/v3/runners/{id}", a.updateRunner)
@@ -118,6 +124,98 @@ func (a *phase3API) listRunners(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+func runnerProxySlotNumber(w http.ResponseWriter, r *http.Request) (int, bool) {
+	slot, err := strconv.Atoi(r.PathValue("slot"))
+	if err != nil || slot < 1 || slot > phase3.MaxRunnerProxySlots {
+		writeError(w, http.StatusBadRequest, "invalid_slot", fmt.Sprintf("slot must be between 1 and %d", phase3.MaxRunnerProxySlots))
+		return 0, false
+	}
+	return slot, true
+}
+
+func (a *phase3API) listRunnerProxySlots(w http.ResponseWriter, r *http.Request) {
+	items, err := a.store.RunnerProxySlots(r.Context())
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (a *phase3API) saveRunnerProxySlot(w http.ResponseWriter, r *http.Request) {
+	slot, ok := runnerProxySlotNumber(w, r)
+	if !ok {
+		return
+	}
+	item, err := a.store.SaveRunnerProxySlot(r.Context(), slot)
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (a *phase3API) loadRunnerProxySlot(w http.ResponseWriter, r *http.Request) {
+	slot, ok := runnerProxySlotNumber(w, r)
+	if !ok {
+		return
+	}
+	targets, err := a.store.RunnerProxySlotTargets(r.Context(), slot)
+	if errors.Is(err, phase3.ErrProxySlotEmpty) {
+		writeError(w, http.StatusConflict, "slot_empty", err.Error())
+		return
+	}
+	if err != nil {
+		storeError(w, err)
+		return
+	}
+	applied, unchanged, failed := 0, 0, 0
+	failures := []string{}
+	for _, target := range targets {
+		label := target.Name
+		if label == "" {
+			label = target.RunnerID.String()
+		}
+		snap, err := a.store.RunnerSnapshot(r.Context(), target.RunnerID)
+		if err != nil {
+			failed++
+			failures = append(failures, fmt.Sprintf("%s: %s", label, err.Error()))
+			continue
+		}
+		if slices.Equal(snap.Config.Proxies, target.Proxies) {
+			unchanged++
+			continue
+		}
+		op, _, err := a.store.SubmitRunnerConfig(r.Context(), target.RunnerID, snap.ConfigRevision, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, "board")
+		if errors.Is(err, phase3.ErrConfigSyncUnsupported) {
+			if _, updateErr := a.store.UpdateRunnerConfig(r.Context(), target.RunnerID, snap.Config.Name, snap.Config.State, snap.Config.WorkerLimit, target.Proxies, true); updateErr != nil {
+				failed++
+				failures = append(failures, fmt.Sprintf("%s: %s", label, updateErr.Error()))
+				continue
+			}
+			applied++
+			continue
+		}
+		if err != nil {
+			failed++
+			failures = append(failures, fmt.Sprintf("%s: %s", label, err.Error()))
+			continue
+		}
+		if !a.websocket.SendConfigApply(op) {
+			_, _ = a.store.FailRunnerConfig(r.Context(), target.RunnerID, op.ID, "runner disconnected before configuration could be applied")
+			failed++
+			failures = append(failures, fmt.Sprintf("%s: runner disconnected before configuration could be applied", label))
+			continue
+		}
+		applied++
+	}
+	result := map[string]any{"slot": slot, "applied": applied, "unchanged": unchanged, "failed": failed}
+	if len(failures) > 0 {
+		result["errors"] = failures
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (a *phase3API) runnerProxies(w http.ResponseWriter, r *http.Request) {

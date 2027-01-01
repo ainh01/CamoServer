@@ -311,9 +311,21 @@ change the configuration revision.
   returns the snapshot and stored name. The legacy `PUT /api/v3/runners/{id}`
   remains an atomic direct edit. Legacy Admins without `config_sync` continue
   to connect and run jobs.
+- **Backup proxy** and **Load proxy** on the Master Board Phase 3 runner card
+  and Phase 3 tab Runners card provide exactly five fixed slots with no
+  add/remove controls. Saving records
+  the current proxy lists of connected Phase 3 runners only, never Phase 2 or
+  aggregate proxies. Loading restores the saved proxies to matching online
+  Phase 3 runners through the revisioned config sync (or a direct edit for a
+  legacy Admin without `config_sync`) and leaves offline runners untouched.
+  `GET /api/v3/runner-proxy-slots` lists the slots (with `saved_at`,
+  `runner_count` and `proxy_count`), `PUT /api/v3/runner-proxy-slots/{slot}`
+  saves slot `1-5`, and `POST /api/v3/runner-proxy-slots/{slot}/load` restores
+  one slot.
 
 The live-sync tables and `config_revision` are added by migration
-`021_phase3_runner_config_sync.sql` (additive only).
+`021_phase3_runner_config_sync.sql` (additive only). The five fixed proxy
+backup slots are added by `027_phase3_runner_proxy_slots.sql`.
 
 ## API
 

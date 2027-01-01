@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1533,5 +1534,122 @@ func TestPhase3CopyConsistentLimitAndRunner(t *testing.T) {
 		"runner_id": uuid.NewString(),
 	}); code != http.StatusNotFound {
 		t.Fatalf("unknown copy runner should 404: %d %s", code, body)
+	}
+}
+
+func TestPhase3RunnerProxySlotBackupAndLoad(t *testing.T) {
+	env := newPhase3(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runners SET connected=false,active_slots=0`); err != nil {
+		t.Fatal(err)
+	}
+	syncID := uuid.New()
+	syncConn, welcome := dialPhase3Sync(t, env.phaseURL, syncID, "online-sync", 2, []string{"phase3", "config_sync"})
+	initial := welcomePhase3Snapshot(t, welcome)
+	ackPhase3Snapshot(t, syncConn, initial)
+	syncProxies := []string{"http://user:pass@sync1.test:8080", "http://user:pass@sync2.test:8080"}
+	submitted := submitPhase3ConfigOK(t, env, syncID, initial.ConfigRevision, "online-sync", "ready", 2, syncProxies)
+	readPhase3Apply(t, syncConn, submitted.Operation)
+	confirmed := confirmPhase3Apply(t, syncConn, submitted.Operation)
+
+	legacyID := uuid.New()
+	dialPhase3Sync(t, env.phaseURL, legacyID, "online-legacy", 1, []string{"phase3"})
+	legacyProxies := []string{"http://user:pass@legacy.test:8080"}
+	if _, err := env.store.UpdateRunnerProxies(ctx, legacyID, legacyProxies); err != nil {
+		t.Fatal(err)
+	}
+
+	offlineID := uuid.New()
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.runners(id,name,state,slot_limit,connected) VALUES($1,'offline-runner','ready',1,false)`, offlineID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.DB.Exec(ctx, `INSERT INTO phase3.runner_proxies(runner_id,line_no,proxy) VALUES($1,1,$2)`, offlineID, "http://user:pass@offline.test:8080"); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body := p3Request(t, "PUT", env.phaseURL+"/api/v3/runner-proxy-slots/1", nil)
+	if code != http.StatusOK {
+		t.Fatalf("save proxy slot status %d: %s", code, body)
+	}
+	var saved phase3.RunnerProxySlot
+	if err := json.Unmarshal([]byte(body), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Slot != 1 || saved.SavedAt == nil || saved.RunnerCount != 2 || saved.ProxyCount != 3 {
+		t.Fatalf("backup should capture only online runners: %#v", saved)
+	}
+
+	code, body = p3Request(t, "GET", env.phaseURL+"/api/v3/runner-proxy-slots", nil)
+	if code != http.StatusOK {
+		t.Fatalf("list proxy slots status %d: %s", code, body)
+	}
+	var listed struct {
+		Items []phase3.RunnerProxySlot `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Items) != 5 || listed.Items[0].SavedAt == nil || listed.Items[1].SavedAt != nil {
+		t.Fatalf("expected exactly five fixed slots: %#v", listed.Items)
+	}
+	if code, body = p3Request(t, "PUT", env.phaseURL+"/api/v3/runner-proxy-slots/6", nil); code != http.StatusBadRequest {
+		t.Fatalf("out-of-range slot should be rejected: %d %s", code, body)
+	}
+	if code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/runner-proxy-slots/2/load", nil); code != http.StatusConflict || !strings.Contains(body, "slot_empty") {
+		t.Fatalf("empty slot load should conflict: %d %s", code, body)
+	}
+
+	newSyncProxies := []string{"http://user:pass@newsync.test:8080"}
+	submittedNew := submitPhase3ConfigOK(t, env, syncID, confirmed.ConfigRevision, "online-sync", "ready", 2, newSyncProxies)
+	readPhase3Apply(t, syncConn, submittedNew.Operation)
+	confirmPhase3Apply(t, syncConn, submittedNew.Operation)
+	if _, err := env.store.UpdateRunnerProxies(ctx, legacyID, []string{"http://user:pass@newlegacy.test:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.DB.Exec(ctx, `UPDATE phase3.runner_proxies SET proxy=$2 WHERE runner_id=$1`, offlineID, "http://user:pass@newoffline.test:8080"); err != nil {
+		t.Fatal(err)
+	}
+
+	code, body = p3Request(t, "POST", env.phaseURL+"/api/v3/runner-proxy-slots/1/load", nil)
+	if code != http.StatusOK {
+		t.Fatalf("load proxy slot status %d: %s", code, body)
+	}
+	var loaded struct {
+		Applied   int      `json:"applied"`
+		Unchanged int      `json:"unchanged"`
+		Failed    int      `json:"failed"`
+		Errors    []string `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(body), &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Applied != 2 || loaded.Unchanged != 0 || loaded.Failed != 0 {
+		t.Fatalf("unexpected load result: %#v", loaded)
+	}
+
+	msg := readEnvelopeWithin(t, syncConn, 5*time.Second)
+	if msg.Type != "runner.config.apply" {
+		t.Fatalf("expected runner.config.apply for online sync runner, got %#v payload=%s", msg, msg.Payload)
+	}
+	var apply phase3ApplyPayload
+	if err := json.Unmarshal(msg.Payload, &apply); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(apply.Config.Proxies, syncProxies) || apply.Config.Name != "online-sync" || apply.Config.WorkerLimit != 2 {
+		t.Fatalf("loaded config = %#v, want proxies %#v", apply.Config, syncProxies)
+	}
+	confirmPhase3Apply(t, syncConn, phase3.RunnerConfigOperation{ID: apply.OperationID, BaseRevision: apply.BaseRevision, Config: apply.Config})
+
+	legacySnap := phase3Snapshot(t, env, legacyID)
+	if !slices.Equal(legacySnap.Config.Proxies, legacyProxies) {
+		t.Fatalf("legacy online runner proxies = %#v, want %#v", legacySnap.Config.Proxies, legacyProxies)
+	}
+	legacyText, err := env.store.RunnerProxies(ctx, legacyID)
+	if err != nil || legacyText != legacyProxies[0]+"\n" {
+		t.Fatalf("legacy proxy rows = %q err=%v", legacyText, err)
+	}
+	offlineText, err := env.store.RunnerProxies(ctx, offlineID)
+	if err != nil || offlineText != "http://user:pass@newoffline.test:8080\n" {
+		t.Fatalf("offline runner should not be restored: %q err=%v", offlineText, err)
 	}
 }

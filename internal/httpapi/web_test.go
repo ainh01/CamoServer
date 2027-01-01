@@ -181,9 +181,12 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 		"Tạm dừng queue Phase 3 sẽ chặn toàn bộ tự động",
 		"<h2>Google mail</h2>",
 		"<h2>Acc Phase 2</h2>",
-		"<h2 title=\"Số tài khoản Phase 3",
-		"không tự retry job lỗi",
+		"<h2 title=\"Số tài khoản Roblox state=harvested",
+		"job lỗi sau 20 lần không tự retry nữa",
 		"không còn tính vào mục tiêu Phase 3",
+		"id=\"mb-proxy-backup\"",
+		"id=\"mb-proxy-load\"",
+		"id=\"mb-proxy-slot-dialog\"",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("index.html is missing threshold/pause definition %q", want)
@@ -194,11 +197,15 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 			t.Errorf("index.html still contains stale archive/target wording %q", forbidden)
 		}
 	}
-	if dialogAt, mainEnd := strings.Index(html, `id="mb-runner-dialog"`), strings.Index(html, "</main>"); dialogAt < 0 || mainEnd < 0 || dialogAt < mainEnd {
+	dialogAt, mainEnd := strings.Index(html, `id="mb-runner-dialog"`), strings.Index(html, "</main>")
+	if dialogAt < 0 || mainEnd < 0 || dialogAt < mainEnd {
 		t.Error("runner editor dialog must live outside the hidden page sections so Phase 3 can open it")
 	}
+	if slotDialogAt := strings.Index(html, `id="mb-proxy-slot-dialog"`); slotDialogAt < 0 || mainEnd < 0 || slotDialogAt < mainEnd {
+		t.Error("proxy backup slot dialog must live outside the hidden page sections")
+	}
 	masterboard := read("/masterboard.js")
-	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshRobloxBins"} {
+	for _, want := range []string{"money: 10000, google: 5000, bins: 2000", "refreshMoney", "refreshGoogle", "refreshRobloxBins", "/api/v3/runner-proxy-slots", "[1, 2, 3, 4, 5]"} {
 		if !strings.Contains(masterboard, want) {
 			t.Errorf("masterboard.js is missing live counter refresh logic %q", want)
 		}
@@ -210,7 +217,14 @@ func TestWebUIMasterboardDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(phase3Store), "SELECT count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL") || strings.Contains(string(phase3Store), "WHERE `+pendingDownloadPredicate") {
+	ensureBody := string(phase3Store)
+	if start := strings.Index(ensureBody, "func (s *Store) EnsureHarvestedTarget"); start >= 0 {
+		ensureBody = ensureBody[start:]
+		if end := strings.Index(ensureBody[len("func (s *Store) EnsureHarvestedTarget"):], "\nfunc "); end >= 0 {
+			ensureBody = ensureBody[:len("func (s *Store) EnsureHarvestedTarget")+end]
+		}
+	}
+	if !strings.Contains(ensureBody, "count(*) FROM roblox_accounts WHERE state='harvested' AND deleted_at IS NULL") || strings.Contains(ensureBody, "pendingDownloadPredicate") {
 		t.Error("EnsureHarvestedTarget must count live non-archived harvested accounts, not pending downloads")
 	}
 	for name, body := range map[string]string{"masterboard.js": masterboard, "phase3.js": read("/phase3.js")} {

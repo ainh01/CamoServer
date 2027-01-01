@@ -14,6 +14,9 @@
     let phase3Enabled = null;
     let phase3Toggling = false;
     let lastSnapshotSeq = 0;
+    let proxySlotMode = "backup";
+    let proxySlotBusy = false;
+    let proxySlots = normalizeProxySlots([]);
 
     function mbVisible() {
         const page = $("page-masterboard");
@@ -497,6 +500,130 @@
         }
     }
 
+    function normalizeProxySlots(items) {
+        const bySlot = new Map((items || []).map((item) => [Number(item.slot), item]));
+        return [1, 2, 3, 4, 5].map((slot) => {
+            const found = bySlot.get(slot) || {};
+            return {
+                slot,
+                saved_at: found.saved_at || null,
+                runner_count: Number(found.runner_count || 0),
+                proxy_count: Number(found.proxy_count || 0),
+            };
+        });
+    }
+
+    function renderProxySlots() {
+        const list = $("mb-proxy-slot-list");
+        if (!list) return;
+        list.replaceChildren();
+        for (const slot of proxySlots) {
+            const saved = Boolean(slot.saved_at);
+            const detail = saved
+                ? `${slot.runner_count.toLocaleString()} runner · ${slot.proxy_count.toLocaleString()} proxy · ${fmtTime(slot.saved_at)}`
+                : "Trống";
+            const button = el("button", {
+                class: `btn ${proxySlotMode === "backup" ? "primary" : "secondary"} small`,
+                type: "button",
+                text: proxySlotMode === "backup" ? "Save" : "Load",
+            });
+            button.disabled = proxySlotBusy || (proxySlotMode === "load" && !saved);
+            button.addEventListener("click", () => {
+                if (proxySlotMode === "backup") saveProxySlot(slot.slot);
+                else loadProxySlot(slot.slot);
+            });
+            list.appendChild(
+                el("div", { class: "mb-proxy-slot-row" }, [
+                    el("div", { class: "mb-proxy-slot-info" }, [
+                        el("div", { class: "mb-proxy-slot-name", text: `Slot ${slot.slot}` }),
+                        el("div", { class: "mb-proxy-slot-detail", text: detail }),
+                    ]),
+                    button,
+                ])
+            );
+        }
+    }
+
+    async function fetchProxySlots() {
+        const { data } = await api("/api/v3/runner-proxy-slots");
+        proxySlots = normalizeProxySlots((data && data.items) || []);
+    }
+
+    function closeProxySlotDialog() {
+        const dialog = $("mb-proxy-slot-dialog");
+        if (dialog && dialog.open) dialog.close();
+    }
+
+    async function openProxySlotDialog(mode) {
+        const dialog = $("mb-proxy-slot-dialog");
+        if (!dialog) return;
+        proxySlotMode = mode === "load" ? "load" : "backup";
+        $("mb-proxy-slot-title").textContent = proxySlotMode === "load" ? "Load proxy" : "Backup proxy";
+        $("mb-proxy-slot-meta").textContent = proxySlotMode === "load"
+            ? "Chọn slot để tải proxy vào các runner Phase 3 đang online."
+            : "Chọn slot để lưu proxy hiện tại của các runner Phase 3 đang online.";
+        proxySlots = normalizeProxySlots([]);
+        proxySlotBusy = true;
+        renderProxySlots();
+        if (typeof dialog.showModal === "function" && !dialog.open) dialog.showModal();
+        try {
+            await fetchProxySlots();
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            proxySlotBusy = false;
+            renderProxySlots();
+        }
+    }
+
+    async function saveProxySlot(slot) {
+        if (proxySlotBusy) return;
+        proxySlotBusy = true;
+        renderProxySlots();
+        try {
+            const { data } = await api(`/api/v3/runner-proxy-slots/${slot}`, { method: "PUT" });
+            const saved = data || {};
+            toast(`Đã backup proxy vào slot ${slot} (${Number(saved.runner_count || 0)} runner online, ${Number(saved.proxy_count || 0)} proxy).`);
+            await fetchProxySlots();
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            proxySlotBusy = false;
+            renderProxySlots();
+        }
+    }
+
+    async function loadProxySlot(slot) {
+        if (proxySlotBusy) return;
+        const target = proxySlots.find((item) => item.slot === slot);
+        if (!target || !target.saved_at) return;
+        proxySlotBusy = true;
+        renderProxySlots();
+        try {
+            const { data } = await api(`/api/v3/runner-proxy-slots/${slot}/load`, { method: "POST" });
+            const applied = Number((data && data.applied) || 0);
+            const unchanged = Number((data && data.unchanged) || 0);
+            const failed = Number((data && data.failed) || 0);
+            closeProxySlotDialog();
+            if (failed) {
+                const first = data && Array.isArray(data.errors) && data.errors.length ? `: ${data.errors[0]}` : "";
+                toast(`Load proxy slot ${slot}: ${applied} runner đã gửi, ${failed} lỗi${first}`, true);
+            } else if (!applied && !unchanged) {
+                toast(`Không có runner Phase 3 nào online trong slot ${slot}.`);
+            } else {
+                const unchangedText = unchanged ? `, ${unchanged} runner không đổi` : "";
+                toast(`Đã gửi load proxy slot ${slot} tới ${applied} runner online${unchangedText}.`);
+            }
+            loadBoard();
+            window.dispatchEvent(new CustomEvent("phase3-runner-updated"));
+        } catch (error) {
+            toast(error.message, true);
+        } finally {
+            proxySlotBusy = false;
+            renderProxySlots();
+        }
+    }
+
     function renderRunners(listId, runners, emptyText) {
         if (listId === "mb-runners-phase3") {
             renderPhase3RunnerList($(listId), runners, emptyText, openRunnerEditor);
@@ -654,6 +781,14 @@
     $("mb-cost-optimized").addEventListener("change", saveSettings);
     $("mb-phase3-download").addEventListener("click", downloadPhase3);
     $("mb-phase3-toggle").addEventListener("click", togglePhase3);
+    $("mb-proxy-backup").addEventListener("click", () => openProxySlotDialog("backup"));
+    $("mb-proxy-load").addEventListener("click", () => openProxySlotDialog("load"));
+    $("p3-proxy-backup").addEventListener("click", () => openProxySlotDialog("backup"));
+    $("p3-proxy-load").addEventListener("click", () => openProxySlotDialog("load"));
+    $("mb-proxy-slot-close").addEventListener("click", closeProxySlotDialog);
+    $("mb-proxy-slot-dialog").addEventListener("click", (event) => {
+        if (event.target === $("mb-proxy-slot-dialog")) closeProxySlotDialog();
+    });
     $("mb-runner-cancel").addEventListener("click", closeRunnerEditor);
     $("mb-runner-form").addEventListener("submit", saveRunner);
     $("mb-runner-reload").addEventListener("click", reloadEditorFromServer);

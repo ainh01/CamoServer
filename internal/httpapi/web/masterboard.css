@@ -192,6 +192,13 @@
     min-width: 0;
 }
 
+.mb-proxy-slot-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
 .mb-runner-list {
     display: flex;
     flex-direction: column;
@@ -330,6 +337,46 @@
     font-weight: 600;
     letter-spacing: 0;
     text-transform: none;
+}
+
+.mb-proxy-slot-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+}
+
+.mb-proxy-slot-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+}
+
+.mb-proxy-slot-row + .mb-proxy-slot-row {
+    border-top: 1px solid var(--line);
+}
+
+.mb-proxy-slot-info {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.mb-proxy-slot-name {
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.mb-proxy-slot-detail {
+    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.mb-proxy-slot-row .btn {
+    min-width: 74px;
 }
 
 @media (max-width: 760px) {
