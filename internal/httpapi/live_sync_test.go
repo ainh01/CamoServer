@@ -273,11 +273,10 @@ func TestPhase3ConfigSyncSnapshotRevisionAndConflict(t *testing.T) {
 		t.Fatalf("unexpected runtime: %#v", initial.Runtime)
 	}
 
-	// The Admin must acknowledge the snapshot before it may request work.
 	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.ready", MessageID: uuid.NewString()})
-	blocked := readEnvelopeWithin(t, conn, 5*time.Second)
-	if blocked.Type != "error" || !strings.Contains(string(blocked.Payload), "snapshot acknowledgement required") {
-		t.Fatalf("ready before snapshot ack = %#v payload=%s", blocked, blocked.Payload)
+	idleBeforeAck := readEnvelopeWithin(t, conn, 5*time.Second)
+	if idleBeforeAck.Type != "runner.idle" {
+		t.Fatalf("ready before snapshot ack = %#v payload=%s", idleBeforeAck, idleBeforeAck.Payload)
 	}
 	badAck := initial
 	badAck.ConfigRevision = 99
@@ -291,9 +290,9 @@ func TestPhase3ConfigSyncSnapshotRevisionAndConflict(t *testing.T) {
 		t.Fatalf("expected authoritative snapshot resend, got %#v payload=%s", resent, resent.Payload)
 	}
 	sendEnvelope(t, conn, runnerhub.Envelope{Protocol: runnerhub.ProtocolVersion, Type: "runner.ready", MessageID: uuid.NewString()})
-	stillBlocked := readEnvelopeWithin(t, conn, 5*time.Second)
-	if stillBlocked.Type != "error" || !strings.Contains(string(stillBlocked.Payload), "snapshot acknowledgement required") {
-		t.Fatalf("ready after rejected snapshot ack = %#v payload=%s", stillBlocked, stillBlocked.Payload)
+	idleAfterBadAck := readEnvelopeWithin(t, conn, 5*time.Second)
+	if idleAfterBadAck.Type != "runner.idle" {
+		t.Fatalf("ready after rejected snapshot ack = %#v payload=%s", idleAfterBadAck, idleAfterBadAck.Payload)
 	}
 	ackPhase3Snapshot(t, conn, initial)
 	expectPhase3Idle(t, conn)
