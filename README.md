@@ -327,7 +327,8 @@ change the configuration revision.
 
 The live-sync tables and `config_revision` are added by migration
 `021_phase3_runner_config_sync.sql` (additive only). The five fixed proxy
-backup slots are added by `027_phase3_runner_proxy_slots.sql`.
+backup slots are added by `027_phase3_runner_proxy_slots.sql`. Cleanup indexes
+for terminal jobs and artifacts are added by `028_clean_done_indexes.sql`.
 
 ## API
 
@@ -477,8 +478,9 @@ HTTP job creation, list and detail responses omit payloads and results but keep
 the error code and message so a failed job explains itself. Event responses keep
 IDs, timestamps, standard levels (`debug`, `info`, `warn`, `error`; other levels
 become `unknown`), phase, message and data. **Clean done jobs** deletes terminal
-job history, its attempts, events and artifacts, and clears Roblox account
-links to those jobs; queued, assigned and running jobs are kept.
+job history, its attempts, events and artifacts in committed batches, and
+clears Roblox account links to those jobs; queued, assigned and running jobs
+are kept.
 
 Create a job or batch with:
 

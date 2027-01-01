@@ -268,6 +268,34 @@ func TestCleanDoneJobs(t *testing.T) {
 	}
 }
 
+func TestCleanDoneJobsMultipleBatches(t *testing.T) {
+	st := testStore(t)
+	server := httptest.NewServer(httpapi.New(st, nil, nil))
+	defer server.Close()
+	ctx := context.Background()
+	activeID := uuid.New()
+	if _, err := st.DB.Exec(ctx, `INSERT INTO jobs(id,type,state,payload) VALUES($1,'phase1','running','{}')`, activeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(ctx, `INSERT INTO jobs(id,type,state,payload)
+		SELECT gen_random_uuid(),'phase1','failed','{}' FROM generate_series(1, 1105)`); err != nil {
+		t.Fatal(err)
+	}
+	var cleaned struct {
+		Cleaned int64 `json:"cleaned"`
+	}
+	if code := postJSON(t, server.URL+"/api/v1/jobs/clean-done", map[string]any{}, &cleaned); code != http.StatusOK || cleaned.Cleaned != 1105 {
+		t.Fatalf("clean done jobs batches: %d %#v", code, cleaned)
+	}
+	var doneCount, activeCount int
+	if err := st.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE state='failed'`).Scan(&doneCount); err != nil || doneCount != 0 {
+		t.Fatalf("failed jobs remained after batched cleanup: %d %v", doneCount, err)
+	}
+	if err := st.DB.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id=$1`, activeID).Scan(&activeCount); err != nil || activeCount != 1 {
+		t.Fatalf("active job was removed by batched cleanup: %d %v", activeCount, err)
+	}
+}
+
 func TestGooglePageCursorAndSummary(t *testing.T) {
 	st := testStore(t)
 	server := httptest.NewServer(httpapi.New(st, nil, nil))

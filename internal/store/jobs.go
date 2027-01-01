@@ -501,33 +501,69 @@ func (s *Store) ClearDisconnectedRunners(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), nil
 }
 
+const cleanDoneBatchSize = 1000
+
 func (s *Store) CleanDoneJobs(ctx context.Context) (int64, error) {
+	var total int64
+	for {
+		cleaned, err := s.cleanDoneJobsBatch(ctx)
+		if err != nil {
+			return total, err
+		}
+		total += cleaned
+		if cleaned < cleanDoneBatchSize {
+			return total, nil
+		}
+	}
+}
+
+func (s *Store) cleanDoneJobsBatch(ctx context.Context) (int64, error) {
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r SET phase2_job_id=NULL
-		FROM jobs j WHERE r.phase2_job_id=j.id AND j.state IN ('succeeded','failed','canceled')`); err != nil {
+	rows, err := tx.Query(ctx, `SELECT id FROM jobs
+		WHERE state IN ('succeeded','failed','canceled')
+		ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, cleanDoneBatchSize)
+	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts r SET phase3_job_id=NULL
-		FROM jobs j WHERE r.phase3_job_id=j.id AND j.state IN ('succeeded','failed','canceled')`); err != nil {
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM job_events WHERE job_id IN
-		(SELECT id FROM jobs WHERE state IN ('succeeded','failed','canceled'))`); err != nil {
+	rows.Close()
+	if len(ids) == 0 {
+		return 0, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET phase2_job_id=NULL
+		WHERE phase2_job_id = ANY($1::uuid[])`, ids); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM job_attempts WHERE job_id IN
-		(SELECT id FROM jobs WHERE state IN ('succeeded','failed','canceled'))`); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE roblox_accounts SET phase3_job_id=NULL
+		WHERE phase3_job_id = ANY($1::uuid[])`, ids); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM artifacts WHERE job_id IN
-		(SELECT id FROM jobs WHERE state IN ('succeeded','failed','canceled'))`); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM job_events WHERE job_id = ANY($1::uuid[])`, ids); err != nil {
 		return 0, err
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM jobs WHERE state IN ('succeeded','failed','canceled')`)
+	if _, err := tx.Exec(ctx, `DELETE FROM job_attempts WHERE job_id = ANY($1::uuid[])`, ids); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM artifacts WHERE job_id = ANY($1::uuid[])`, ids); err != nil {
+		return 0, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM jobs WHERE id = ANY($1::uuid[])`, ids)
 	if err != nil {
 		return 0, err
 	}

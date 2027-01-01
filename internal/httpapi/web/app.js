@@ -1406,7 +1406,9 @@ function wire() {
         const button = $("clean-jobs");
         if (button.disabled) return;
         if (!(await confirmAction("Delete all succeeded, failed, and canceled jobs and their logs? This cannot be undone. Queued, assigned, and running jobs are kept."))) return;
+        const label = button.textContent;
         button.disabled = true;
+        button.textContent = "Cleaning…";
         try {
             const { data } = await api("/api/v1/jobs/clean-done", { method: "POST" });
             const detailDone = state.detailJob && ["succeeded", "failed", "canceled"].includes(state.detailJob.state);
@@ -1421,6 +1423,7 @@ function wire() {
         } catch (error) {
             toast(error.message, true);
         } finally {
+            button.textContent = label;
             button.disabled = false;
         }
     });
