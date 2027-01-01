@@ -233,9 +233,9 @@ eligible Phase 2 accounts into Phase 3 before calculating the Google and Phase
   deleted_at IS NULL`) plus active copied Phase 3 jobs
   (`state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).
   Only when that total is below the threshold does the server copy consistent
-  accounts for the shortfall with `max_attempts=5`; if the live harvested count
+  accounts for the shortfall with `max_attempts=20`; if the live harvested count
   already meets or exceeds the threshold, it creates nothing. A failing job is
-  retried automatically until its fifth attempt, then becomes terminally
+  retried automatically until attempt 20, then becomes terminally
   failed. Once failed or canceled, jobs are never retried or requeued
   automatically. `0` disables this rule.
 

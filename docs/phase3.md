@@ -31,7 +31,7 @@ neither counts nor gates anything per IP.
 4. The machine reports the result: `succeeded` with the username, password,
    the job's cookie and the uid the worker proved it logged in as, or `failed`
    with a reason. The server rejects a success whose cookie or uid does not
-   match the job; a failed job goes back to the queue for its next attempt when max_attempts allows it (default 5 attempts), as
+   match the job; a failed job goes back to the queue for its next attempt when max_attempts allows it (default 20 attempts), as
    in the main app.
 5. After the number of successes set on the machine (25 by default; Roblox
    allows 29 per IP), the machine changes its VPN IP itself and continues.
@@ -150,8 +150,8 @@ One more button in the tab bar, one page, one script file. The page has:
   figure as the Acc phase 3 card) plus active copied Phase 3 jobs
   `state IN ('queued','assigned','running')` with `roblox_account_id IS NOT
   NULL`; only when that sum is below target does it copy consistent accounts for
-  the shortfall with `max_attempts=5`, never filling past an already-satisfied
-  threshold. A job is requeued on failure until its fifth attempt, then becomes
+  the shortfall with `max_attempts=20`, never filling past an already-satisfied
+  threshold. A job is requeued on failure until attempt 20, then becomes
   terminally failed, and terminal failed or canceled jobs are not retried
   automatically, though a later deficit may copy different eligible accounts.
   A threshold of `0` disables that rule before any external call or job insert.
@@ -225,7 +225,7 @@ CREATE TABLE phase3.jobs (
     cookie_hash text NOT NULL,                 -- sha256 hex of the cookie the job was created with
     result jsonb,
     attempt_number integer NOT NULL DEFAULT 0 CHECK (attempt_number >= 0),
-    max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 100),
+    max_attempts integer NOT NULL DEFAULT 20 CHECK (max_attempts BETWEEN 1 AND 100),
     active_attempt_id uuid,
     lease_expires_at timestamptz,
     cancel_requested boolean NOT NULL DEFAULT false,
@@ -392,8 +392,8 @@ All routes are under `/api/v3`; anything else under `/api/v3/` returns a JSON
 | `PUT /api/v3/runners/{id}/proxies` | Replace the runner proxy list |
 | `GET /api/v3/events` | SSE stream of snapshot changes: initial `event: snapshot` `{seq, snapshot}` per runner, then one per change; 15-second keepalive comments |
 | `GET /api/v3/jobs?state=&q=&limit=&offset=` | List jobs (passwords and cookies redacted) |
-| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `max_attempts` defaults to 5; `limit` caps the non-empty rows processed (0 or omitted means all); lines past the queue cap are counted as ignored; returns inserted, duplicates, ignored and rejected lines |
-| `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; `max_attempts` defaults to 5; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, archive the sources, and never exceed the remaining queue capacity (3x connected ready worker limits); returns the number inserted |
+| `POST /api/v3/jobs` | Body `{text, max_attempts?, runner_id?, finish_acc?, limit?}`; at most 100,000 rows, one job per line; `max_attempts` defaults to 20; `limit` caps the non-empty rows processed (0 or omitted means all); lines past the queue cap are counted as ignored; returns inserted, duplicates, ignored and rejected lines |
+| `POST /api/v3/jobs/copy-consistent` | Body `{max_attempts?, runner_id?, finish_acc?, limit?}`; `max_attempts` defaults to 20; move up to `limit` consistent accounts (0 or omitted means all) from main into Phase 3 jobs pinned to `runner_id` when given, archive the sources, and never exceed the remaining queue capacity (3x connected ready worker limits); returns the number inserted |
 | `GET /api/v3/queue` | Queue assignment state: `{paused}` |
 | `POST /api/v3/queue/pause` | Pause assignment: connected runners receive `runner.idle`, running jobs continue, queued jobs wait |
 | `POST /api/v3/queue/resume` | Resume assignment |
@@ -419,10 +419,11 @@ The queue pause gate is server-side and does not cancel or interrupt attempts al
 - `internal/store/migrations/019_phase3_runner_state.sql`: ready/maintenance.
 - `internal/store/migrations/020_phase3_runner_workers.sql`,
   `021_phase3_runner_config_sync.sql`,
-  `022_phase3_default_attempts.sql`, `023_phase3_default_attempts_5.sql` and
-  `024_masterboard_cost_optimized.sql`: worker limit `1-10`, revisioned live
+  `022_phase3_default_attempts.sql`, `023_phase3_default_attempts_5.sql`,
+  `024_masterboard_cost_optimized.sql`, `025_runner_error_name.sql` and
+  `026_phase3_default_attempts_20.sql`: worker limit `1-10`, revisioned live
   configuration sync (`config_revision`, `runner_config_operations`),
-  `max_attempts` default 5 and the default-on `cost_optimized` setting.
+  `max_attempts` default 20 and the default-on `cost_optimized` setting.
 - `internal/phase3/store.go`, `internal/phase3/configsync.go`,
   `internal/phase3/events.go`: the Phase 3 store operations, revisioned
   snapshots/operations and the event broker.

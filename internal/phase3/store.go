@@ -22,6 +22,7 @@ import (
 
 const MaxImportAccounts = 100000
 const MaxRunnerProxies = 100000
+const DefaultMaxAttempts = 20
 const queueCapacityFactor = 3
 
 const (
@@ -1106,7 +1107,7 @@ func (s *Store) EnsureHarvestedTarget(ctx context.Context) (int, error) {
 	if shortfall > MaxImportAccounts {
 		shortfall = MaxImportAccounts
 	}
-	copied, err := copyConsistentTx(ctx, tx, 5, nil, false, shortfall)
+	copied, err := copyConsistentTx(ctx, tx, DefaultMaxAttempts, nil, false, shortfall)
 	if err != nil {
 		return 0, err
 	}

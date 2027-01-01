@@ -339,7 +339,7 @@
     async function p3Copy() {
         p3SetMsg("Copying…", "");
         try {
-            const body = { max_attempts: 5, finish_acc: $("p3-finish-acc").checked };
+            const body = { max_attempts: 20, finish_acc: $("p3-finish-acc").checked };
             const runnerId = $("p3-runner").value;
             if (runnerId) body.runner_id = runnerId;
             const rawLimit = $("p3-limit").value.trim();
