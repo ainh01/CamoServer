@@ -1396,8 +1396,8 @@ func TestPhase3DefaultMaxAttempts(t *testing.T) {
 		t.Fatalf("expected 2 queued jobs, got %d", len(queued))
 	}
 	for _, job := range queued {
-		if job["max_attempts"].(float64) != 20 {
-			t.Fatalf("default max_attempts=%v, want 20: %#v", job["max_attempts"], job)
+		if job["max_attempts"].(float64) != 50 {
+			t.Fatalf("default max_attempts=%v, want 50: %#v", job["max_attempts"], job)
 		}
 	}
 }

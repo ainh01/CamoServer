@@ -234,9 +234,9 @@ eligible Phase 2 accounts into Phase 3 before calculating the Google and Phase
   deleted_at IS NULL`) plus active copied Phase 3 jobs
   (`state IN ('queued','assigned','running') AND roblox_account_id IS NOT NULL`).
   Only when that total is below the threshold does the server copy consistent
-  accounts for the shortfall with `max_attempts=20`; if the live harvested count
+  accounts for the shortfall with `max_attempts=50`; if the live harvested count
   already meets or exceeds the threshold, it creates nothing. A failing job is
-  retried automatically until attempt 20, then becomes terminally
+  retried automatically until attempt 50, then becomes terminally
   failed. Once failed or canceled, jobs are never retried or requeued
   automatically. `0` disables this rule.
 
@@ -332,6 +332,8 @@ backup slots are added by `027_phase3_runner_proxy_slots.sql`. Cleanup indexes
 for terminal jobs and artifacts are added by `028_clean_done_indexes.sql`;
 `029_job_events_attempt_index.sql` indexes the `job_events.attempt_id` foreign
 key so deleting job attempts does not rescan the full events table per attempt.
+`030_phase3_default_attempts_50.sql` raises the Phase 3 default retry limit to 50
+for new and active jobs.
 
 ## API
 

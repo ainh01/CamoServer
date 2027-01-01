@@ -277,7 +277,7 @@ class Dashboard(unittest.TestCase):
         ) as request_info:
             page.click('#p3-copy')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'max_attempts': 20, 'finish_acc': False,
+            'max_attempts': 50, 'finish_acc': False,
             'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         expect(page.locator('#p3-msg')).to_contain_text('Copied 2')
         page.check('#p3-finish-acc')
@@ -286,7 +286,7 @@ class Dashboard(unittest.TestCase):
         ) as request_info:
             page.click('#p3-copy')
         self.assertEqual(json.loads(request_info.value.post_data), {
-            'max_attempts': 20, 'finish_acc': True,
+            'max_attempts': 50, 'finish_acc': True,
             'runner_id': '44444444-4444-4444-4444-444444444444', 'limit': 5})
         page.click('#p3-pause')
         expect(page.locator('#p3-pause')).to_have_text('Resume queue')
