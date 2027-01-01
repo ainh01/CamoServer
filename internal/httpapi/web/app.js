@@ -151,11 +151,10 @@ function stateBadge(value) {
 
 function sortPhase3Runners(runners) {
     return [...runners].sort((a, b) => {
-        const maintenanceA = a.state === "maintenance" ? 1 : 0;
-        const maintenanceB = b.state === "maintenance" ? 1 : 0;
-        if (maintenanceA !== maintenanceB) return maintenanceA - maintenanceB;
         const connected = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
         if (connected) return connected;
+        const ready = Number(b.state === "ready") - Number(a.state === "ready");
+        if (ready) return ready;
         const name = String(a.name || "").localeCompare(String(b.name || ""), undefined, {
             numeric: true,
             sensitivity: "base",

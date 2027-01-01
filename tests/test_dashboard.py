@@ -42,6 +42,16 @@ class Dashboard(unittest.TestCase):
         self.page.goto('http://dashboard.test/')
         self.page.wait_for_function('state.lastLoaded > 0 && !state.busy', timeout=3000)
 
+    def test_phase3_runner_sort_order(self):
+        order = self.page.evaluate('''() => sortPhase3Runners([
+            {id: 'off-ready', connected: false, state: 'ready', name: 'May 1'},
+            {id: 'on-maint', connected: true, state: 'maintenance', name: 'May 0'},
+            {id: 'on-ready-z', connected: true, state: 'ready', name: 'May 10'},
+            {id: 'on-ready-a', connected: true, state: 'ready', name: 'May 2'},
+            {id: 'on-ready-b', connected: true, state: 'ready', name: 'May 9'},
+        ]).map((runner) => runner.id)''')
+        self.assertEqual(order, ['on-ready-a', 'on-ready-b', 'on-ready-z', 'on-maint', 'off-ready'])
+
     def respond(self, route):
         parsed = urlparse(route.request.url)
         path = parsed.path.removeprefix('/')

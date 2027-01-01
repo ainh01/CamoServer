@@ -138,17 +138,6 @@
         }
     }
 
-    function sortedRunners(runners) {
-        return [...runners].sort((a, b) => {
-            const online = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
-            if (online) return online;
-            const aTime = a.created_at ? new Date(a.created_at).getTime() : Number.POSITIVE_INFINITY;
-            const bTime = b.created_at ? new Date(b.created_at).getTime() : Number.POSITIVE_INFINITY;
-            if (aTime !== bTime) return aTime - bTime;
-            return String(a.id || "").localeCompare(String(b.id || ""));
-        });
-    }
-
     function countProxyLines(text) {
         return text ? text.split(/\r\n|\r|\n/).filter((line) => line.trim() !== "").length : 0;
     }
@@ -520,7 +509,7 @@
             list.appendChild(el("div", { class: "mb-runner-empty", text: emptyText }));
             return;
         }
-        for (const runner of sortedRunners(runners)) {
+        for (const runner of sortPhase3Runners(runners)) {
             list.appendChild(
                 el("div", { class: "mb-runner-row" }, [
                     el("div", { class: "mb-runner-name", text: runner.name || runner.id || "—", title: runner.name || "" }),

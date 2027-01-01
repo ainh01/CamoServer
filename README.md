@@ -158,7 +158,7 @@ everyday workflow without using the API directly:
   phase 3 (succeeded, not yet downloaded) counts, the Phase 3 queue toggle,
   runner lists and the three automation thresholds. Runner rows show only the
   name, a round connected light, ready/maintenance, proxy count and **Edit**,
-  sorted ready before maintenance, connected before disconnected, then by name.
+  sorted connected before disconnected, ready before maintenance, then by name.
   The server evaluates these thresholds every 5 seconds; setting a threshold
   to 0 disables that rule. While Master Board is visible, the browser refreshes
   money every 10s (and re-fetches Google mail if the balance changed), Google

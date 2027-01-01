@@ -88,7 +88,7 @@ One more button in the tab bar, one page, one script file. The page has:
   never blank even when the runner sends no progress events.
 - **Runners:** one compact row per machine with only the name, a round
   connected/disconnected light, ready/maintenance, proxy count and **Edit**.
-  Rows sort ready before maintenance, connected before disconnected, then by
+  Rows sort connected before disconnected, ready before maintenance, then by
   name on both the Phase 3 tab and Master Board. **New runner** is not needed: a
   machine registers itself with its name and worker limit. **Edit** opens the
   same revision-conflict-aware editor as Master Board. The Board editor and the
